@@ -6,12 +6,18 @@
 
 1. 在本站首頁選「申請註冊」，填寫帳號及 12 至 128 字元的密碼。
 2. 管理員登入後，打開「帳號管理」，核對申請者身分後選「核准」。帳號由申請者自行填寫，系統不寄驗證信。可停用或重新核准一般帳號。
-3. 核准後登入，選擇已獲授權的參考音檔、輸入逐字稿，再上傳 UTF-8 CSV。每次只執行一個合成工作。保持頁面開啟即可在完成時自動下載 ZIP。
+3. 核准後登入，在「參考聲音」選男聲 1–3 或女聲 1–3，試聽並確認自動帶出的逐字稿，再上傳 UTF-8 CSV。也可選「自行上傳」，使用已獲授權的音檔並填入逐字稿。每次只執行一個合成工作。保持頁面開啟即可在完成時自動下載 ZIP。
 4. 點選「我的合成結果」，依 CSV 檔名、完成時間、筆數和大小辨認批次，可重新下載或按「刪除」並確認。每頁列出 10 筆。若送出後關閉頁面，回來時可按「重新整理」查看已完成的結果。
 5. 完成的 ZIP 會保留到本人手動刪除，重新登入或服務重啟後仍可取得。刪除會移除站上的 ZIP 和清單紀錄，無法從網站復原，已下載的副本不受影響。備份依管理者保留週期到期。僅工作建立者能查詢、下載或刪除，即使管理員也不能查看別人的結果。
-6. ZIP 內的 manifest.csv 含合成文字，請妥善管理。原始參考音檔和逐字稿在工作結束後清除。尚在處理的工作遇服務重啟需重新送出。停用帳號會阻止後續存取，已開始的運算仍會完成。
+6. ZIP 內的 manifest.csv 含合成文字，請妥善管理。自行上傳的參考音檔和逐字稿在工作結束後清除。尚在處理的工作遇服務重啟需重新送出。停用帳號會阻止後續存取，已開始的運算仍會完成。
 
 部署前可在開發環境執行 `docker compose config --quiet` 和 `docker compose build`。需提供測試用 `DATABASE_URL`。正式環境由管理者在 Coolify 設定，不要把帳密提交至 Git。
+
+### 內建臺灣華語
+
+六組為 [數位產業署 Taiwan-Tongues 示範語料](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample) 中的 Common Voice 22.0 原始錄音片段，文字及錄音均標示 CC0 1.0。試聽播放參考音檔，合成結果會因輸入和模型而不同。不得嘗試辨識錄音者，請標示 AI 合成，勿冒名或暗示本人背書。詳見[來源、處理與使用說明](web/voices/SOURCES.md)。
+
+核准並登入後可用 `GET /v1/voices` 取得清單，用 `GET /v1/voices/{voice_id}/audio` 試聽。批次 `POST /v1/batch/jobs` 和 `POST /v1/batch/speech` 的表單可只傳 `batch_csv` 及 `voice_id`（例如 `female-2`），伺服器依編號取用音檔和逐字稿。自行上傳時改傳 `batch_csv`、`speaker_prompt_audio` 和 `speaker_prompt_text_transcription`。單筆 `POST /v1/audio/speech` 也可在 JSON 加上 `voice_id`，省略時沿用原本的預設聲音。所有 POST 都需登入 Cookie 和 `X-BV-Request: 1`。
 
 ### WAV 句尾處理
 

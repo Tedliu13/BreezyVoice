@@ -1,0 +1,51 @@
+{
+  "male-1": {
+    "label": "男聲 1",
+    "transcript": "基隆至竹南間的鐵路幹線。信義線和新北投支線。這才是正常的春天天氣。",
+    "source_indices": [
+      165,
+      374,
+      474
+    ]
+  },
+  "male-2": {
+    "label": "男聲 2",
+    "transcript": "我是今天會議的主持人。後續確實依本計畫辦理。",
+    "source_indices": [
+      464,
+      324
+    ]
+  },
+  "male-3": {
+    "label": "男聲 3",
+    "transcript": "坊間真的有很多不錯的書可以讀。找了一家烤牛舌店。",
+    "source_indices": [
+      355,
+      576
+    ]
+  },
+  "female-1": {
+    "label": "女聲 1",
+    "transcript": "區域的和平穩定與發展。追求社會的真正和解。",
+    "source_indices": [
+      51,
+      302
+    ]
+  },
+  "female-2": {
+    "label": "女聲 2",
+    "transcript": "無論是建置運算系統或語音資料庫。讓大家知道你想做什麼事。",
+    "source_indices": [
+      211,
+      362
+    ]
+  },
+  "female-3": {
+    "label": "女聲 3",
+    "transcript": "我們未來將結合政府現有資源。常常我們只是被話語的蜜糖所包覆。",
+    "source_indices": [
+      65,
+      175
+    ]
+  }
+}

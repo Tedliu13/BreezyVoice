@@ -17,6 +17,11 @@
 web/**
 !web/*.html
 !web/csv-sample.csv
+!web/voices/
+web/voices/**
+!web/voices/voices.json
+!web/voices/male-[123].wav
+!web/voices/female-[123].wav
 !data/
 data/**
 !data/example.wav

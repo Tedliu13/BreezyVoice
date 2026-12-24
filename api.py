@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import (
     APIRouter,
+    Depends,
     FastAPI,
     Form,
     HTTPException,
@@ -46,6 +47,7 @@ def load_wav(*args):
 
 
 class Settings(BaseSettings):
+    enable_builtin_voices: bool = True
     model_path: str = Field(
         default="MediaTek-Research/BreezyVoice",
         description="Specifies the model used for speech synthesis.",
@@ -74,6 +76,7 @@ class Settings(BaseSettings):
 
 class SpeechRequest(BaseModel):
     model: str = ""
+    voice_id: str = Field(default="", max_length=32)
     input: str = Field(min_length=1, max_length=500,
         description="The content that will be synthesized into speech. You can include phonetic symbols if needed, though they should be used sparingly.",
         examples=["今天天氣真好"],
@@ -116,7 +119,9 @@ def sanitize_filename(filename: str) -> str:
     return cleaned or "output"
 
 
-def read_prompt_audio(upload: UploadFile) -> object:
+def read_prompt_audio(upload: UploadFile | Path) -> object:
+    if isinstance(upload, Path):
+        return load_wav(str(upload), 16000)
     suffix = Path(upload.filename or "prompt.wav").suffix or ".wav"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
         temp_file.write(upload.file.read())
@@ -591,6 +596,46 @@ async def database_error(request: Request, exc: Exception):
 
 router = APIRouter(prefix="/v1")
 WEB_DIR = Path(__file__).resolve().parent / "web"
+VOICE_DIR = WEB_DIR / "voices"
+VOICES = json.loads((VOICE_DIR / "voices.json").read_text(encoding="utf-8"))
+
+
+def builtin_prompt(request: Request, voice_id: str) -> tuple[Path, str]:
+    if not request.app.state.settings.enable_builtin_voices or voice_id not in VOICES:
+        raise HTTPException(404, "找不到此內建聲音。")
+    return VOICE_DIR / f"{voice_id}.wav", VOICES[voice_id]["transcript"]
+
+
+@router.get("/voices")
+def list_voices(request: Request):
+    if not request.app.state.settings.enable_builtin_voices:
+        return []
+    return [
+        {"id": key, "label": voice["label"], "transcript": voice["transcript"]}
+        for key, voice in VOICES.items()
+    ]
+
+
+@router.get("/voices/{voice_id}/audio")
+def preview_voice(request: Request, voice_id: str):
+    path, _ = builtin_prompt(request, voice_id)
+    return FileResponse(path, media_type="audio/wav")
+
+
+def batch_prompt(
+    request: Request,
+    voice_id: str = Form("", max_length=32),
+    speaker_prompt_audio: UploadFile | None = None,
+    speaker_prompt_text_transcription: str = Form("", max_length=1000),
+) -> tuple[Path | UploadFile, str]:
+    text = speaker_prompt_text_transcription.strip()
+    if voice_id:
+        if speaker_prompt_audio is not None or text:
+            raise HTTPException(400, "內建聲音和自行上傳請擇一使用。")
+        return builtin_prompt(request, voice_id)
+    if not text or speaker_prompt_audio is None or speaker_prompt_audio.size == 0:
+        raise HTTPException(400, "請選擇內建聲音，或提供參考音檔與逐字稿。")
+    return speaker_prompt_audio, text
 
 
 @app.get("/", include_in_schema=False)
@@ -625,17 +670,18 @@ async def get_models(request: Request):
 
 @router.post("/audio/speech")
 def speech_endpoint(request: Request, payload: SpeechRequest):
+    preset = builtin_prompt(request, payload.voice_id) if payload.voice_id else None
     begin_usage(request.app)
     try:
         ensure_runtime(request.app)
         prompt_text_bopomo = to_bopomofo(
             request.app.state.cosyvoice,
             request.app.state.bopomofo_converter,
-            request.app.state.settings.speaker_prompt_text_transcription,
+            preset[1] if preset else request.app.state.settings.speaker_prompt_text_transcription,
         )
         audio_bytes = synthesize_wav_bytes(
             request.app.state.cosyvoice,
-            request.app.state.prompt_speech_16k,
+            read_prompt_audio(preset[0]) if preset else request.app.state.prompt_speech_16k,
             prompt_text_bopomo,
             payload.input,
             request.app.state.bopomofo_converter,
@@ -654,20 +700,14 @@ def speech_endpoint(request: Request, payload: SpeechRequest):
 @router.post("/batch/speech")
 def batch_speech_endpoint(
     request: Request,
-    speaker_prompt_audio: UploadFile,
     batch_csv: UploadFile,
-    speaker_prompt_text_transcription: str = Form(..., max_length=1000),
+    prompt: tuple[Path | UploadFile, str] = Depends(batch_prompt),
 ):
     begin_usage(request.app)
     try:
         ensure_runtime(request.app)
 
-        prompt_text = speaker_prompt_text_transcription.strip()
-        if not prompt_text:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="speaker_prompt_text_transcription is required.",
-            )
+        speaker_prompt_audio, prompt_text = prompt
 
         csv_bytes = batch_csv.file.read()
         rows = parse_batch_rows(csv_bytes)
@@ -707,24 +747,10 @@ def batch_speech_endpoint(
 @router.post("/batch/jobs", response_model=BatchJobResponse)
 def create_batch_job_endpoint(
     request: Request,
-    speaker_prompt_audio: UploadFile,
     batch_csv: UploadFile,
-    speaker_prompt_text_transcription: str = Form(..., max_length=1000),
+    prompt: tuple[Path | UploadFile, str] = Depends(batch_prompt),
 ):
-
-    prompt_text = speaker_prompt_text_transcription.strip()
-    if not prompt_text:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="speaker_prompt_text_transcription is required.",
-        )
-
-    if speaker_prompt_audio.size == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="speaker_prompt_audio is required.",
-        )
-
+    audio, prompt_text = prompt
     owner = request.state.user["id"]
     begin_usage(request.app)
     job_id = None
@@ -733,8 +759,8 @@ def create_batch_job_endpoint(
             owner=owner,
             csv_bytes=batch_csv.file.read(),
             csv_name=batch_csv.filename or "batch.csv",
-            speaker_prompt_audio_bytes=speaker_prompt_audio.file.read(),
-            speaker_prompt_audio_filename=speaker_prompt_audio.filename or "prompt.wav",
+            speaker_prompt_audio_bytes=audio.read_bytes() if isinstance(audio, Path) else audio.file.read(),
+            speaker_prompt_audio_filename=audio.name if isinstance(audio, Path) else audio.filename or "prompt.wav",
             speaker_prompt_text_transcription=prompt_text,
         )
         record_usage(request.app)

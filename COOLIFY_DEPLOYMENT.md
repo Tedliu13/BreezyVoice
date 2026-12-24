@@ -28,6 +28,7 @@
 | `ADMIN_USERNAME` | 初次建帳必填。3 到 64 個英數字或 `._@-`，英數字開頭，統一小寫 |
 | `ADMIN_PASSWORD` | 初次建帳必填，秘密值。12 到 128 字元，建議密碼管理器產生獨立長密碼 |
 | `MODEL_PATH` | 選填，預設 MediaTek-Research/BreezyVoice。只允許管理者指定可信任模型，載入 YAML 和權重會執行模型程式 |
+| `ENABLE_BUILTIN_VOICES` | 選填，預設 true。設為 false 並重新部署可關閉內建選單、試聽與以編號合成，仍可自行上傳 |
 | `SPEAKER_PROMPT_AUDIO_PATH`、`SPEAKER_PROMPT_TEXT_TRANSCRIPTION` | 選填，單筆 API 預設示例音檔及逐字稿，兩者須相符。詳見 .env.example |
 | `TTS_RETRY_ACTIVE_END` | 選填，預設 true。最後 40 毫秒仍有明顯聲音時最多重試最後一句一次，單句工作最壞情況需推論兩次。設 false 可關閉重試 |
 | `PRELOAD_MODEL` | 選填，預設 false，首次請求才下載模型。預載時須依下載時間調整健康檢查寬限期 |
@@ -50,6 +51,14 @@
 
 建置需要 Ubuntu、PyPI、PyTorch 與 ModelScope 套件來源。首次合成需要 Hugging Face 模型、g2pW 及其 tokenizer。保留 Python 3.10 是為了相容 ttsfrd 的 cp310 Linux wheel，使用 Ubuntu 22.04 發行版套件。升級前須驗證語音前處理和模型載入。預設模型固定於 [e33b502](https://huggingface.co/MediaTek-Research/BreezyVoice/commit/e33b502e0ac21c16b0ee0d00df66ac3fa737393d)。上游程式比對基準為 [d592c9d](https://github.com/mtkresearch/BreezyVoice/commit/d592c9d3e8927a0f53f68616387060dcd32a05ea)。
 
+### 內建臺灣華語
+
+六個 WAV 和 `web/voices/voices.json` 共約 1.3 MB，隨映像的 `COPY web ./web` 打包。部署時請保留 `.dockerignore` 的六個 WAV 和清單例外。無須另下載語料、設定金鑰、改掛載或變更資料表。重建相同版本即可復原內建音檔。停用功能不會從映像刪除檔案。
+
+- 部署前由管理者核對[來源及使用範圍](web/voices/SOURCES.md)。CC0 未表示錄音者同意具名仿聲、代言或其他涉及人格權的用途。對外發布請清楚標示 AI 合成，正式代言或需特定授權時請使用另獲明確同意的素材。
+- 未登入請求 `/v1/voices` 和 `/v1/voices/male-1/audio` 須回 401。以已核准一般帳號逐一試聽三男三女，核對逐字稿並以同一份 CSV 實測六組音色、發音及句尾。切回自行上傳時須可繼續使用自訂素材。關閉選單時清單應為空，試聽和指定內建編號均應回 404。
+- 內建錄音只作為參考，介面播放的是原錄音。請不要將使用者上傳檔案或未核准素材放進 Git 或映像。
+
 ### CSV 驗收
 
 範例檔 `web/csv-sample.csv` 隨映像打包，無需新增環境變數或掛載。更新時需保留 `.dockerignore` 的單檔例外。部署後以一般帳號點選「範例下載」，確認可取得三筆文字，未登入存取 `/v1/batch/csv-sample.csv` 應回 401。使用範例檔測試合成，以 Excel 開啟新 ZIP 中的 `manifest.csv` 核對中文。同步與背景批次都使用 UTF-8 BOM 及 CRLF，不回寫舊 ZIP。
@@ -69,7 +78,7 @@
 | tmpfs | 記憶體，上限 2 GiB | /tmp | 否 | 參考音檔及請求暫存，僅 UID 10001 可用，容器停止即失效 |
 | Coolify 獨立 PostgreSQL volume | 由管理者確認實際名稱 | /var/lib/postgresql | 否 | 帳號、密碼雜湊、審核及登入狀態、批次結果索引，應用不直接掛載 |
 
-無 bind mount，無共用資料集、公開資料庫埠、特權、host network 或 Docker socket。Docker named volume 的實際名稱可能含資源前綴。模型和統計目錄由映像預建，首次部署請驗證容器使用者可寫。執行中的進度留在單一行程，重啟不能續跑。參考音檔在工作結束時清除，失敗訊息僅供短時間查詢。
+無 bind mount，無共用資料集、公開資料庫埠、特權、host network 或 Docker socket。Docker named volume 的實際名稱可能含資源前綴。模型和統計目錄由映像預建，首次部署請驗證容器使用者可寫。執行中的進度留在單一行程，重啟不能續跑。自行上傳的參考音檔及內建聲音的工作副本在工作結束時清除，失敗訊息僅供短時間查詢。
 
 已完成的網站批次 ZIP 保存在統計檔同層的 `batch-results/<job_id>.zip`。PostgreSQL 的 `bv_batch_results` 保存擁有者、原始 CSV 檔名、筆數、大小與完成時間。兩者須成對保存。使用者可在「我的合成結果」手動刪除自己的 ZIP 和索引，沒有自動過期或容量清除。管理員停用帳號不會刪除結果。完成檔含生成語音和合成文字，請限制備份存取及加密。
 

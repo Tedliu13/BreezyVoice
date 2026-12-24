@@ -7,6 +7,7 @@ import secrets
 import tempfile
 import time
 import unittest
+import wave
 import zipfile
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -25,6 +26,8 @@ class BoundaryTests(unittest.TestCase):
         self.assertIn("申請註冊", client.get("/").text)
         for path in [
             "/v1/models",
+            "/v1/voices",
+            "/v1/voices/male-1/audio",
             "/v1/runtime/status",
             "/admin/users",
             "/auth/me",
@@ -43,6 +46,17 @@ class BoundaryTests(unittest.TestCase):
             client.delete("/v1/batch/jobs/test", headers={"X-BV-Request": "1"}).status_code, 401
         )
         self.assertEqual(client.delete("/v1/batch/jobs/test").status_code, 403)
+
+    def test_builtin_voice_files(self):
+        expected = {f"{gender}-{n}" for gender in ("male", "female") for n in range(1, 4)}
+        self.assertEqual(set(api.VOICES), expected)
+        for key, voice in api.VOICES.items():
+            self.assertTrue(voice["transcript"].strip())
+            with wave.open(str(api.VOICE_DIR / f"{key}.wav")) as audio:
+                self.assertEqual(
+                    (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()), (16000, 1, 2)
+                )
+                self.assertTrue(5 < audio.getnframes() / 16000 < 30)
 
     def test_manifest_escapes_text_and_preserves_newlines(self):
         rows = api.parse_batch_rows('text\r\n"氣溫, ""偏低""\r\n請保暖"\r\n'.encode())
@@ -169,6 +183,69 @@ class AccountTests(unittest.TestCase):
             [r["text"] for r in csv.DictReader(StringIO(raw.decode("utf-8-sig")))],
             [r["text"] for r in rows],
         )
+
+    def test_builtin_voices_and_prompt_selection(self):
+        c = self.client
+        c.post("/auth/login", json=self.admin)
+        voices = c.get("/v1/voices").json()
+        self.assertEqual(len(voices), 6)
+        for item in voices:
+            self.assertEqual(set(item), {"id", "label", "transcript"})
+            wav = c.get(f"/v1/voices/{item['id']}/audio")
+            self.assertEqual(wav.headers["content-type"], "audio/wav")
+            self.assertEqual(wav.content, (api.VOICE_DIR / (item["id"] + ".wav")).read_bytes())
+        key = "female-2"
+        expected = (api.VOICE_DIR / (key + ".wav")).read_bytes()
+        text = api.VOICES[key]["transcript"]
+        files = {"batch_csv": ("test.csv", "text\n臺灣天氣".encode())}
+        with (
+            patch.object(api, "ensure_runtime"),
+            patch.object(api, "load_wav", side_effect=lambda path, rate: Path(path).read_bytes()),
+            patch.object(api, "to_bopomofo", side_effect=lambda model, converter, value: value),
+            patch.object(api, "synthesize_wav_bytes", return_value=b"mock") as synth,
+        ):
+            api.app.state.cosyvoice = api.app.state.bopomofo_converter = None
+            self.assertEqual(
+                c.post("/v1/audio/speech", json={"input": "臺灣天氣", "voice_id": key}).status_code, 200
+            )
+            self.assertEqual(
+                c.post("/v1/batch/speech", files=files, data={"voice_id": key}).status_code, 200
+            )
+            job = c.post("/v1/batch/jobs", files=files, data={"voice_id": key})
+            self.assertEqual(job.status_code, 200)
+            for _ in range(200):
+                if not api.app.state.active_users:
+                    break
+                time.sleep(0.02)
+            self.assertFalse(api.app.state.active_users)
+            self.assertEqual(synth.call_count, 3)
+            for call in synth.call_args_list:
+                self.assertEqual(call.args[1:3], (expected, text))
+            self.assertEqual(c.delete("/v1/batch/jobs/" + job.json()["job_id"]).status_code, 200)
+            self.assertEqual(c.get(f"/v1/voices/{key}/audio").content, expected)
+
+    def test_builtin_voice_validation(self):
+        c = self.client
+        c.post("/auth/login", json=self.admin)
+        files = {"batch_csv": ("test.csv", b"text\ntest")}
+        for url in ["/v1/batch/jobs", "/v1/batch/speech"]:
+            self.assertEqual(c.post(url, files=files).status_code, 400)
+            self.assertEqual(
+                c.post(url, files=files, data={"voice_id": "../../data/example"}).status_code, 404
+            )
+            data = {"voice_id": "male-1", "speaker_prompt_text_transcription": "override"}
+            self.assertEqual(c.post(url, files=files, data=data).status_code, 400)
+            mixed = {**files, "speaker_prompt_audio": ("override.wav", b"bad")}
+            self.assertEqual(c.post(url, files=mixed, data={"voice_id": "male-1"}).status_code, 400)
+        with patch.object(api.app.state.settings, "enable_builtin_voices", False):
+            self.assertEqual(c.get("/v1/voices").json(), [])
+            self.assertEqual(c.get("/v1/voices/male-1/audio").status_code, 404)
+            self.assertEqual(
+                c.post("/v1/batch/jobs", files=files, data={"voice_id": "male-1"}).status_code, 404
+            )
+            self.assertEqual(
+                c.post("/v1/audio/speech", json={"input": "test", "voice_id": "male-1"}).status_code, 404
+            )
 
     def test_busy_and_failure_recovery(self):
         c = self.client

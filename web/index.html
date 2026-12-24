@@ -132,6 +132,7 @@
     }
 
     input[type="text"],
+    select,
     textarea,
     input[type="file"] {
       width: 100%;
@@ -148,6 +149,9 @@
       resize: vertical;
       line-height: 1.6;
     }
+
+    #voice-preview { width: 100%; margin-top: 12px; }
+    #prompt-text:read-only { min-height: 0; background: transparent; }
 
     .hint,
     .template {
@@ -336,7 +340,7 @@
         <button type="button" class="secondary" id="logout">登出</button>
       </div>
       <h1>BreezyVoice 語音合成</h1>
-      <p>上傳已獲授權的參考音檔、逐字稿和 CSV，系統會逐筆合成 WAV，完成後自動下載 ZIP。每批最多 100 筆，每筆最多 500 字，上傳總量限 32 MiB。</p>
+      <p>選擇參考聲音並上傳 CSV，系統會逐筆合成 WAV，完成後自動下載 ZIP。每批最多 100 筆，每筆最多 500 字，上傳總量限 32 MiB。</p>
     </section>
     <section id="admin" class="card" hidden>
       <h2>帳號管理</h2>
@@ -348,14 +352,25 @@
       <form id="batch-form" class="card">
         <h2>批次輸入</h2>
 
-        <div class="field">
-          <label for="prompt-audio">Prompt 音檔</label>
+        <div class="field" id="voice-field" hidden>
+          <label for="voice-preset">參考聲音</label>
+          <select id="voice-preset" name="voice_id">
+            <option value="">自行上傳</option>
+          </select>
+          <div id="voice-player" hidden>
+            <audio id="voice-preview" controls preload="none" aria-label="試聽參考聲音"></audio>
+            <div class="hint">來源為 Common Voice（CC0）。請標示 AI 合成，勿冒名或辨識錄音者。</div>
+          </div>
+        </div>
+
+        <div class="field" id="upload-field">
+          <label for="prompt-audio">參考音檔</label>
           <input id="prompt-audio" name="speaker_prompt_audio" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg" required>
         </div>
 
         <div class="field">
-          <label for="prompt-text">Prompt 音檔文字</label>
-          <textarea id="prompt-text" maxlength="1000" name="speaker_prompt_text_transcription" placeholder="請貼上 prompt 音檔實際念出的內容" required></textarea>
+          <label for="prompt-text">參考音檔逐字稿</label>
+          <textarea id="prompt-text" rows="3" maxlength="1000" name="speaker_prompt_text_transcription" placeholder="請貼上參考音檔實際念出的內容" required></textarea>
         </div>
 
         <div class="field">
@@ -445,12 +460,39 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     </section>
 
     <section class="footer">
-      ZIP 包含 WAV 與 <code>manifest.csv</code>。參考音檔會在工作結束時清除。
+      ZIP 包含 WAV 與 <code>manifest.csv</code>。自行上傳的參考音檔會在工作結束時清除。
     </section>
   </main>
 
   <script>
     const form = document.getElementById("batch-form");
+    const voiceSelect = document.getElementById("voice-preset");
+    const preview = document.getElementById("voice-preview");
+    const audioInput = document.getElementById("prompt-audio");
+    const transcript = document.getElementById("prompt-text");
+    let customText = "";
+
+    fetchJson("/v1/voices").then(voices => {
+      if (!voices.length) return;
+      const group = document.createElement("optgroup");
+      group.label = "臺灣華語";
+      for (const voice of voices) group.append(new Option(voice.label, voice.id));
+      voiceSelect.append(group);
+      document.getElementById("voice-field").hidden = false;
+      voiceSelect.addEventListener("change", () => {
+        const voice = voices.find(item => item.id === voiceSelect.value);
+        if (!transcript.readOnly) customText = transcript.value;
+        transcript.value = voice ? voice.transcript : customText;
+        transcript.readOnly = !!voice;
+        audioInput.disabled = !!voice;
+        document.getElementById("upload-field").hidden = !!voice;
+        document.getElementById("voice-player").hidden = !voice;
+        preview.pause();
+        if (voice) preview.src = "/v1/voices/" + encodeURIComponent(voice.id) + "/audio";
+        else preview.removeAttribute("src");
+        preview.load();
+      });
+    }).catch(() => setStatus("內建聲音暫時無法載入，仍可自行上傳。", "error"));
     const statusEl = document.getElementById("status");
     const submitButton = document.getElementById("submit-button");
     const downloadLink = document.getElementById("download-link");
@@ -724,19 +766,23 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
       submitButton.disabled = true;
 
       const formData = new FormData();
-      const promptAudio = document.getElementById("prompt-audio").files[0];
+      const promptAudio = audioInput.files[0];
       const batchCsv = document.getElementById("batch-csv").files[0];
-      const promptText = document.getElementById("prompt-text").value.trim();
+      const promptText = transcript.value.trim();
 
-      if (!promptAudio || !batchCsv || !promptText) {
-        setStatus("請先補齊 prompt 音檔、prompt 文字與 CSV。", "error");
+      if ((!voiceSelect.value && !promptAudio) || !batchCsv || !promptText) {
+        setStatus("請確認參考聲音、逐字稿與 CSV。", "error");
         stopProgress();
         submitButton.disabled = false;
         return;
       }
 
-      formData.append("speaker_prompt_audio", promptAudio);
-      formData.append("speaker_prompt_text_transcription", promptText);
+      if (voiceSelect.value) {
+        formData.append("voice_id", voiceSelect.value);
+      } else {
+        formData.append("speaker_prompt_audio", promptAudio);
+        formData.append("speaker_prompt_text_transcription", promptText);
+      }
       formData.append("batch_csv", batchCsv);
 
       try {

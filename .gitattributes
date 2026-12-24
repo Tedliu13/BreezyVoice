@@ -1,1 +1,2 @@
 web/csv-sample.csv -text
+web/voices/*.wav binary

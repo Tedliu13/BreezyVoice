@@ -28,6 +28,7 @@ COPY data/example.wav ./data/example.wav
 COPY web ./web
 
 USER 10001:10001
-RUN python -c "import api, ttsfrd, single_inference, matcha.utils.audio, cosyvoice.flow.decoder, cosyvoice.dataset.processor"
+RUN python -c "import api, ttsfrd, single_inference, matcha.utils.audio, cosyvoice.flow.decoder, cosyvoice.dataset.processor" \
+    && python -c "import api; assert len(api.VOICES) == 6 and all((api.VOICE_DIR / (key + '.wav')).is_file() for key in api.VOICES)"
 EXPOSE 8080
 CMD ["python", "api.py"]

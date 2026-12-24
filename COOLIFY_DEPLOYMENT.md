@@ -9,6 +9,10 @@
 - 在新服務尚未開放流量時，由管理者把已驗證的統計檔複製至**新** `app-state` 的 `/state/breezyvoice-stats.json`，確認 UID/GID 10001 可讀寫，建議檔案模式 0600。若目的已有統計，先分別備份並核對期間，不可直接覆蓋或相加。重啟服務後登入對照 `usage_count` 與 `converted_files_count`。無歷史統計才從零開始。新掛載不會自動搬移舊內容。
 - 公開模型預設重新下載。若舊服務使用自訂模型或音色，先確認授權、備份與存取方式，再由管理者規劃獨立唯讀資料掛載。目前設定只包含隨專案提供的 `data/example.wav`。
 
+### 從一小時暫存版升級
+
+先請使用者在舊服務停止前下載要保留的舊 ZIP。舊檔及擁有者資料分別在 tmpfs 和舊行程記憶體內，不能在重啟後自動轉入。請先備份現有 PostgreSQL 和 app-state，再以同一資源和相同掛載更新。無需新增環境變數或更換卷。升級後可使用 `python -m accounts migrate` 重複建置缺少的表與索引。
+
 ## 2. Coolify 管理者設定
 
 1. 在同一 destination 建立獨立 **PostgreSQL 18** Resource，持久路徑 `/var/lib/postgresql`，僅限內部網路。使用專屬空資料庫和專屬帳號，給予該 schema 建表、索引及日常資料讀寫權，不需要超級使用者權限或 extensions。不要讓新映像直接掛載舊版資料庫。
@@ -36,7 +40,7 @@
 |---|---|
 | 開發環境驗證與建置 | `docker compose config --quiet`、`docker compose build`，先設測試用 DATABASE_URL |
 | 啟動 | Dockerfile CMD 為 `python api.py`，監聽 `0.0.0.0:8080`。單一 replica、單一 Uvicorn worker |
-| Migration | 容器中執行 `python -m accounts migrate`，可重複執行。啟動也會以交易及鎖建立缺少的 bv_users、bv_sessions 和索引，不刪表。無管理員且缺初始設定時啟動會失敗 |
+| Migration | 容器中執行 `python -m accounts migrate`，可重複執行。啟動也會以交易及鎖建立缺少的 bv_users、bv_sessions、bv_batch_results 和索引，不刪表。無管理員且缺初始設定時啟動會失敗 |
 | Health check | 容器內 GET `http://127.0.0.1:8080/healthz`，只檢查網站與資料庫讀取。每 30 秒、逾時 5 秒、重試 3 次、啟動寬限 120 秒。合成需另外實測 |
 | 資源 | Linux amd64，UID/GID 10001。上限 4 CPU、12 GiB RAM，包含暫存記憶體。預估映像與快取先保留 20 GiB，資料庫先留 1 GiB 並監控，實際用量依模型、帳號與備份成長 |
 | 工作與日誌 | 同時只接受 1 個合成工作，忙碌時回 429。每批最多 100 筆、每筆 500 字，逐字稿上限 1000 字，批次請求含檔案共 32 MiB。json-file 每檔 10 MiB，保留 3 檔。restart 為 unless-stopped |
@@ -50,16 +54,20 @@
 | type | source | destination | read-only | 用途 |
 |---|---|---|---|---|
 | volume | model-cache | /cache | 否 | Hugging Face、g2pW 等可再下載內容，須確認來源可用後才可重建 |
-| volume | app-state | /state | 否 | 累計人次和檔案數 JSON，需備份 |
-| tmpfs | 記憶體，上限 2 GiB | /tmp | 否 | 參考音檔、請求及批次 ZIP，僅 UID 10001 可用，容器停止即失效 |
-| Coolify 獨立 PostgreSQL volume | 由管理者確認實際名稱 | /var/lib/postgresql | 否 | 帳號、密碼雜湊、審核及登入狀態，應用不直接掛載 |
+| volume | app-state | /state | 否 | 累計統計 JSON 及 /state/batch-results/ 下的已完成 ZIP，需備份 |
+| tmpfs | 記憶體，上限 2 GiB | /tmp | 否 | 參考音檔及請求暫存，僅 UID 10001 可用，容器停止即失效 |
+| Coolify 獨立 PostgreSQL volume | 由管理者確認實際名稱 | /var/lib/postgresql | 否 | 帳號、密碼雜湊、審核及登入狀態、批次結果索引，應用不直接掛載 |
 
-無 bind mount，無共用資料集、公開資料庫埠、特權、host network 或 Docker socket。Docker named volume 的實際名稱可能含資源前綴。模型和統計目錄由映像預建，首次部署請驗證容器使用者可寫。批次狀態留在單一行程，完成或失敗後約一小時清理，暫存容量不足須縮小批次。使用者自行保存需要的成果，不把聲音、逐字稿或 ZIP 納入排程備份。
+無 bind mount，無共用資料集、公開資料庫埠、特權、host network 或 Docker socket。Docker named volume 的實際名稱可能含資源前綴。模型和統計目錄由映像預建，首次部署請驗證容器使用者可寫。執行中的進度留在單一行程，重啟不能續跑。參考音檔在工作結束時清除，失敗訊息僅供短時間查詢。
+
+已完成的網站批次 ZIP 保存在統計檔同層的 `batch-results/<job_id>.zip`。PostgreSQL 的 `bv_batch_results` 保存擁有者、原始 CSV 檔名、筆數、大小與完成時間。兩者須成對保存。使用者可在「我的合成結果」手動刪除自己的 ZIP 和索引，沒有自動過期或容量清除。管理員停用帳號不會刪除結果。完成檔含生成語音和合成文字，請限制備份存取及加密。
+
+容量以每日新增 ZIP 總量扣除本人刪除量估算。例如每天 100 批、每批 10 MiB 且無刪除，30 天約增加 29.3 GiB，備份另計。管理者應監控 /state 所在磁碟，建議 80% 告警。空間不足時先暫停新工作，勿將 app-state 當成快取清理。異常中斷可能留下未發佈的 .partial 或未登錄的 ZIP。先停止寫入、備份並比對索引與檔名，未確認來源及權限前不得移除或交給其他帳號。
 
 ## 5. 備份、復原與驗收
 
 1. PostgreSQL 設 Coolify Scheduled Backup 或用 PostgreSQL 18 工具執行 `pg_dump -Fc`。建議每日一次，保留 14 份日備份和 8 份週備份，加密送至異地 S3。可用 `--exclude-table-data=public.bv_sessions` 避免復原舊登入。資料卷本身不能取代備份。
-2. 每日及升級前備份 `app-state` 的統計檔，記錄校驗碼與數值，採相同異地保存週期。自訂不可重建音色或模型需另做加密備份。不要只備份在同一顆 SSD。
+2. 每日及升級前先暫停新工作和刪除、等現有工作完成，再配對備份 PostgreSQL 及 `app-state` 的統計檔與 `batch-results/*.zip`，記錄校驗碼、工作識別碼及統計值，採相同異地保存週期。已刪除檔案可能仍存在較早備份，直到保留期結束。自訂不可重建音色或模型需另做加密備份。不要只備份在同一顆 SSD。
 3. 先在隔離環境建**全新空白** PostgreSQL 18，使用專屬帳號及 `pg_restore --exit-on-error --no-owner --no-acl -d "$RESTORE_DATABASE_URL" backup.dump` 復原。若備份含登入資料，切換前在隔離還原庫將 `bv_sessions.expires_at` 設為過去時間，避免舊 Cookie 恢復效力。比對帳號數、管理者與審核狀態。禁止以正式庫作為演練目標。
-4. 還原統計到新的 app-state，確認權限及雜湊，設定新 Internal URL，重跑 migration，驗證健康檢查、登入、核准、批次內容及統計後才切換。回滾時保留新舊資料與備份，切回相容的映像及對應資料庫和卷，不對正式資料做破壞性降版。
-5. 上線前以兩個一般帳號及管理者測試註冊、待審拒絕、核准、停用、登出和下載隔離。用已授權的短音檔與兩列 CSV 驗證首次下載、實際發音、WAV 數量、manifest、重啟後帳號和統計。確認反向代理保留 Cookie、請求標頭與長度，並確認檔案上限和逾時。健康檢查成功無法證明模型可用。
+4. 還原同時間點的統計和 ZIP 到新的 app-state，確認 UID/GID 10001、雜湊、索引擁有者、檔案數和大小，核對備份後已刪除項目並避免重新公開，設定新 Internal URL，重跑 migration，驗證健康檢查、登入、核准、批次內容及統計後才切換。回滾時保留新舊資料與備份，切回相容的映像及對應資料庫和卷，不對正式資料做破壞性降版。
+5. 上線前以兩個一般帳號及管理者測試註冊、待審拒絕、核准、停用、登出和下載隔離。用已授權的短音檔與兩列 CSV 驗證首次下載、實際發音、WAV 數量、manifest、重啟後帳號、統計和重新下載的 ZIP 雜湊。再用測試檔驗證只有本人可手動刪除、確認後清單與檔案均移除。確認反向代理保留 Cookie、請求標頭與長度，並確認檔案上限和逾時。健康檢查成功無法證明模型可用。

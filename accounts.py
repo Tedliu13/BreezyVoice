@@ -58,6 +58,18 @@ def migrate():
             )
         """)
         db.execute("CREATE INDEX IF NOT EXISTS bv_session_expiry ON bv_sessions(expires_at)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS bv_batch_results (
+                job_id text PRIMARY KEY CHECK (job_id ~ '^[0-9a-f]{32}$'),
+                user_id bigint NOT NULL REFERENCES bv_users(id),
+                csv_name text NOT NULL,
+                total integer NOT NULL CHECK (total > 0),
+                size_bytes bigint NOT NULL CHECK (size_bytes > 0),
+                finished_at timestamptz NOT NULL DEFAULT now()
+            )
+        """)
+        db.execute("""CREATE INDEX IF NOT EXISTS bv_results_by_owner
+                      ON bv_batch_results(user_id, finished_at DESC, job_id DESC)""")
 
 
 class Credentials(BaseModel):
@@ -118,7 +130,7 @@ async def access_control(request: Request, call_next):
         # Same-origin JS or an explicit API client. Do not enable cross-origin CORS.
         if request.headers.get("x-bv-request") != "1":
             return JSONResponse({"detail": "請從本站送出請求。"}, 403)
-        length = request.headers.get("content-length", "")
+        length = request.headers.get("content-length", "0" if request.method == "DELETE" else "")
         limit = 32 * 1024**2 if path.startswith("/v1/batch/") else 16384
         if (
             not length.isdecimal()

@@ -22,6 +22,7 @@ from fastapi import (
     FastAPI,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     status,
@@ -363,7 +364,7 @@ def get_runtime_status_payload(app: FastAPI) -> RuntimeStatusResponse:
 
 def runtime_idle_monitor(app: FastAPI) -> None:
     while not getattr(app.state, "shutdown_requested", False):
-        expire_jobs()
+        forget_failed_jobs()
         idle_unload_seconds = app.state.settings.idle_unload_seconds
         if idle_unload_seconds > 0 and getattr(app.state, "runtime_ready", False):
             if getattr(app.state, "active_users", 0) > 0:
@@ -381,24 +382,47 @@ JOB_ROOT = Path(tempfile.gettempdir()) / "breezyvoice-batch-jobs"
 JOB_ROOT.mkdir(parents=True, exist_ok=True)
 
 
-def expire_jobs():
+def forget_failed_jobs():
+    # Failed jobs have no ZIP. Keep only their error response briefly for polling.
     with JOB_STORE_LOCK:
-        expired = [key for key, job in JOB_STORE.items() if job.get("expires", float("inf")) < time.time()]
-        for key in expired:
-            del JOB_STORE[key]
-    for key in expired:
-        shutil.rmtree(JOB_ROOT / key, ignore_errors=True)
+        for key, job in list(JOB_STORE.items()):
+            if job["status"] == "failed" and job["failed_at"] < time.time() - 3600:
+                del JOB_STORE[key]
 
 
 def get_job(job_id: str, owner: int) -> dict[str, Any]:
     with JOB_STORE_LOCK:
         job = JOB_STORE.get(job_id)
-    if job is None or job["owner"] != owner or job.get("expires", float("inf")) <= time.time():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Batch job not found.",
+        if job and job["owner"] == owner:
+            return dict(job)
+    with accounts.connect() as db:
+        saved = db.execute(
+            "SELECT total FROM bv_batch_results WHERE job_id=%s AND user_id=%s",
+            (job_id, owner),
+        ).fetchone()
+    if not saved:
+        raise HTTPException(404, "找不到這筆合成結果。")
+    return {"status": "completed", "completed": saved["total"],
+            "total": saved["total"], "current": saved["total"]}
+
+
+def result_path(app: FastAPI, job_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise HTTPException(404, "找不到這筆合成結果。")
+    return app.state.results_dir / f"{job_id}.zip"
+
+
+def publish_result(app: FastAPI, job_id: str, job: dict[str, Any], partial: Path) -> None:
+    # Publish only a closed ZIP, on the same filesystem as its staging file.
+    with accounts.connect() as db:
+        db.execute(
+            """INSERT INTO bv_batch_results (job_id, user_id, csv_name, total, size_bytes)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (job_id, job["owner"], job["csv_name"], job["total"], partial.stat().st_size),
         )
-    return job
+        partial.rename(result_path(app, job_id))
+    with JOB_STORE_LOCK:
+        JOB_STORE.pop(job_id, None)
 
 
 def serialize_job(job_id: str, job: dict[str, Any]) -> BatchJobResponse:
@@ -427,6 +451,7 @@ def set_job_state(job_id: str, **updates: Any) -> dict[str, Any]:
 def create_batch_job(
     owner: int,
     csv_bytes: bytes,
+    csv_name: str,
     speaker_prompt_audio_bytes: bytes,
     speaker_prompt_audio_filename: str,
     speaker_prompt_text_transcription: str,
@@ -455,7 +480,7 @@ def create_batch_job(
             "rows": rows,
             "prompt_path": str(prompt_path),
             "prompt_text": speaker_prompt_text_transcription,
-            "zip_path": str(job_dir / "breezyvoice-batch.zip"),
+            "csv_name": Path(csv_name.replace("\\", "/")).name[:200] or "batch.csv",
             "error": None,
         }
     return job_id
@@ -463,6 +488,7 @@ def create_batch_job(
 
 def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
     job = get_job(job_id, owner)
+    partial = result_path(app, job_id).with_suffix(".partial")
     set_job_state(job_id, status="processing")
     try:
         ensure_runtime(app)
@@ -473,8 +499,7 @@ def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
             job["prompt_text"],
         )
 
-        zip_path = Path(job["zip_path"])
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
+        with zipfile.ZipFile(partial, "x", compression=zipfile.ZIP_DEFLATED) as zip_file:
             manifest_rows = ["filename,text"]
             for index, row in enumerate(job["rows"], start=1):
                 set_job_state(
@@ -497,14 +522,15 @@ def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
                 record_converted_files(app, 1)
             zip_file.writestr("manifest.csv", "\n".join(manifest_rows).encode("utf-8"))
 
-        set_job_state(job_id, status="completed", current=job["total"])
+        publish_result(app, job_id, job, partial)
     except Exception as exc:  # noqa: BLE001 - terminate the job without logging private input
         logging.getLogger(__name__).error("Batch synthesis failed (%s)", type(exc).__name__)
-        set_job_state(job_id, status="failed", error="合成失敗，請檢查音檔與文字或聯絡管理員。")
+        set_job_state(job_id, status="failed", failed_at=time.time(), rows=[], prompt_text="",
+                      error="合成或儲存失敗，請檢查輸入或聯絡管理員。")
     finally:
+        shutil.rmtree(JOB_ROOT / job_id, ignore_errors=True)
         end_usage(app)
-        set_job_state(job_id, expires=time.time() + 3600, rows=[], prompt_text="")
-        Path(job["prompt_path"]).unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
 
 
 @asynccontextmanager
@@ -519,6 +545,8 @@ async def lifespan(app: FastAPI):
     app.state.runtime_status = "未載入"
     app.state.active_users = 0
     load_persistent_stats(app)
+    app.state.results_dir = app.state.stats_file_path.parent / "batch-results"
+    app.state.results_dir.mkdir(mode=0o700, exist_ok=True)
     app.state.shutdown_requested = False
     app.state.runtime_monitor = threading.Thread(
         target=runtime_idle_monitor,
@@ -693,6 +721,7 @@ def create_batch_job_endpoint(
         job_id = create_batch_job(
             owner=owner,
             csv_bytes=batch_csv.file.read(),
+            csv_name=batch_csv.filename or "batch.csv",
             speaker_prompt_audio_bytes=speaker_prompt_audio.file.read(),
             speaker_prompt_audio_filename=speaker_prompt_audio.filename or "prompt.wav",
             speaker_prompt_text_transcription=prompt_text,
@@ -701,33 +730,62 @@ def create_batch_job_endpoint(
         threading.Thread(target=run_batch_job, args=(request.app, job_id, owner), daemon=True).start()
     except Exception:
         if job_id:
-            set_job_state(job_id, expires=0)
-            expire_jobs()
+            with JOB_STORE_LOCK:
+                JOB_STORE.pop(job_id, None)
+            shutil.rmtree(JOB_ROOT / job_id, ignore_errors=True)
         end_usage(request.app)
         raise
     return serialize_job(job_id, get_job(job_id, owner))
 
 
+@router.get("/batch/jobs")
+def list_results(request: Request, offset: int = Query(0, ge=0, le=2147483647)):
+    with accounts.connect() as db:
+        rows = db.execute(
+            """SELECT job_id, csv_name, total, size_bytes, finished_at
+               FROM bv_batch_results WHERE user_id=%s
+               ORDER BY finished_at DESC, job_id DESC LIMIT 11 OFFSET %s""",
+            (request.state.user["id"], offset),
+        ).fetchall()
+    return {"items": rows[:10], "has_more": len(rows) > 10}
+
+
 @router.get("/batch/jobs/{job_id}", response_model=BatchJobResponse)
-async def get_batch_job_endpoint(request: Request, job_id: str):
+def get_batch_job_endpoint(request: Request, job_id: str):
     return serialize_job(job_id, get_job(job_id, request.state.user["id"]))
 
 
 @router.get("/batch/jobs/{job_id}/download")
-async def download_batch_job_endpoint(request: Request, job_id: str):
+def download_batch_job_endpoint(request: Request, job_id: str):
     job = get_job(job_id, request.state.user["id"])
     if job["status"] != "completed":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Batch job is not completed yet.",
-        )
-    zip_path = Path(job["zip_path"])
-    if not zip_path.exists():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Batch ZIP file is not available.",
-        )
-    return FileResponse(zip_path, media_type="application/zip", filename="breezyvoice-batch.zip")
+        raise HTTPException(409, "工作尚未完成。")
+    path = result_path(request.app, job_id)
+    if not path.is_file():
+        raise HTTPException(404, "找不到 ZIP，請聯絡管理員確認儲存空間。")
+    return FileResponse(path, media_type="application/zip", filename=f"breezyvoice-{job_id[:8]}.zip")
+
+
+@router.delete("/batch/jobs/{job_id}")
+def delete_result(request: Request, job_id: str):
+    owner = request.state.user["id"]
+    with JOB_STORE_LOCK:
+        job = JOB_STORE.get(job_id)
+        if job and job["owner"] == owner:
+            raise HTTPException(409, "只能刪除已完成的合成結果。")
+    with accounts.connect() as db:
+        row = db.execute(
+            "DELETE FROM bv_batch_results WHERE job_id=%s AND user_id=%s RETURNING job_id",
+            (job_id, owner),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "找不到這筆合成結果。")
+        # A failed unlink rolls back the database deletion so the owner can retry.
+        try:
+            result_path(request.app, row["job_id"]).unlink()
+        except OSError as exc:
+            raise HTTPException(500, "無法刪除 ZIP，已保留紀錄，請聯絡管理員。") from exc
+    return {"deleted": True}
 
 
 app.include_router(router)

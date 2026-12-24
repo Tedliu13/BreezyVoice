@@ -6,8 +6,10 @@
 
 1. 在本站首頁選「申請註冊」，填寫帳號及 12 至 128 字元的密碼。
 2. 管理員登入後，打開「帳號管理」，核對申請者身分後選「核准」。帳號由申請者自行填寫，系統不寄驗證信。可停用或重新核准一般帳號。
-3. 核准後登入，選擇已獲授權的參考音檔、輸入逐字稿，再上傳 UTF-8 CSV。每次只執行一個合成工作。請保持頁面開啟，完成後立即保存 ZIP。
-4. 只有工作建立者可查詢進度及下載。參考音檔在工作結束時清除，ZIP 暫存約一小時，服務重啟即失效。停用帳號會阻止後續存取，已開始的運算仍會完成。
+3. 核准後登入，選擇已獲授權的參考音檔、輸入逐字稿，再上傳 UTF-8 CSV。每次只執行一個合成工作。保持頁面開啟即可在完成時自動下載 ZIP。
+4. 點選「我的合成結果」，依 CSV 檔名、完成時間、筆數和大小辨認批次，可重新下載或按「刪除」並確認。每頁列出 10 筆。若送出後關閉頁面，回來時可按「重新整理」查看已完成的結果。
+5. 完成的 ZIP 會保留到本人手動刪除，重新登入或服務重啟後仍可取得。刪除會移除站上的 ZIP 和清單紀錄，無法從網站復原，已下載的副本不受影響。備份依管理者保留週期到期。僅工作建立者能查詢、下載或刪除，即使管理員也不能查看別人的結果。
+6. ZIP 內的 manifest.csv 含合成文字，請妥善管理。原始參考音檔和逐字稿在工作結束後清除。尚在處理的工作遇服務重啟需重新送出。停用帳號會阻止後續存取，已開始的運算仍會完成。
 
 部署前可在開發環境執行 `docker compose config --quiet` 和 `docker compose build`。需提供測試用 `DATABASE_URL`。正式環境由管理者在 Coolify 設定，不要把帳密提交至 Git。
 
@@ -163,6 +165,8 @@ python batch_inference.py \
 filename,text
 intro,今天天氣真好
 ```
+
+已登入的建立者可用 `GET /v1/batch/jobs?offset=0` 查詢已完成結果，以 `GET /v1/batch/jobs/{job_id}/download` 下載，或用 `DELETE /v1/batch/jobs/{job_id}` 刪除。刪除需附 `X-BV-Request: 1`。同步串接端點 `/v1/batch/speech` 仍直接回傳 ZIP，不建立歷史紀錄。
 
 原本共用的 `API_KEY` 已取消。所有 `/v1` 路由都要求已核准帳號的登入 Cookie。程式串接需先 `POST /auth/login`，傳送含 `username`、`password` 的 JSON，沿用同一個 HTTPS 用戶端及 Cookie，最後 `POST /auth/logout`。每個 POST 都要送出 `X-BV-Request: 1` 及 Content-Length。單筆端點保留 `POST /v1/audio/speech` 的請求格式。可安裝 `httpx`，執行 `python openai_api_inference.py`，依提示登入。若測試其他站台，可指定 `BREEZYVOICE_URL` 為信任的 HTTPS 網址。
 

@@ -26,6 +26,7 @@ class BoundaryTests(unittest.TestCase):
             "/v1/runtime/status",
             "/admin/users",
             "/auth/me",
+            "/v1/batch/jobs",
             "/v1/batch/jobs/test",
             "/v1/batch/jobs/test/download",
             "/docs",
@@ -35,6 +36,10 @@ class BoundaryTests(unittest.TestCase):
         for path in ["/v1/audio/speech", "/v1/batch/speech", "/v1/batch/jobs", "/admin/users/1"]:
             self.assertEqual(client.post(path, headers={"X-BV-Request": "1"}).status_code, 401)
         self.assertEqual(client.post("/auth/login").status_code, 403)
+        self.assertEqual(
+            client.delete("/v1/batch/jobs/test", headers={"X-BV-Request": "1"}).status_code, 401
+        )
+        self.assertEqual(client.delete("/v1/batch/jobs/test").status_code, 403)
 
     def test_batch_limits(self):
         for csv in ["text\n" + "x\n" * 101, "text\n" + "z" * 501]:
@@ -118,10 +123,9 @@ class AccountTests(unittest.TestCase):
         self.assertIsNone(accounts.session_user(admin_cookie))
         self.assertEqual(c.post("/auth/login", json=user).status_code, 403)
 
-    def test_job_isolation_and_failure_recovery(self):
+    def test_busy_and_failure_recovery(self):
         c = self.client
         c.post("/auth/login", json=self.admin)
-        owner = c.get("/auth/me").json()["id"]
         with (
             patch.object(api, "ensure_runtime", side_effect=RuntimeError("test")),
             self.assertRaises(RuntimeError),
@@ -133,37 +137,103 @@ class AccountTests(unittest.TestCase):
             self.assertEqual(c.post("/v1/audio/speech", json={"input": "test"}).status_code, 429)
         finally:
             api.end_usage(api.app)
+
+    def submit_batch(self, fail=False):
+        c = self.client
         with (
             patch.object(api, "ensure_runtime"),
             patch.object(api, "load_wav"),
             patch.object(api, "to_bopomofo"),
-            patch.object(api, "synthesize_wav_bytes", return_value=b"mock"),
+            patch.object(
+                api,
+                "synthesize_wav_bytes",
+                return_value=b"mock",
+                side_effect=RuntimeError("test") if fail else None,
+            ),
         ):
             api.app.state.cosyvoice = api.app.state.bopomofo_converter = None
             job = c.post(
                 "/v1/batch/jobs",
                 data={"speaker_prompt_text_transcription": "hello"},
                 files={
-                    "batch_csv": ("test.csv", b"text\nhello"),
+                    "batch_csv": ("合成.csv", b"text\nhello"),
                     "speaker_prompt_audio": ("test.wav", b"test"),
                 },
             )
             self.assertEqual(job.status_code, 200)
             key = job.json()["job_id"]
-            path = "/v1/batch/jobs/" + key
-            for _ in range(100):
-                if "expires" in api.get_job(key, owner):
+            for _ in range(200):
+                if not api.app.state.active_users:
                     break
                 time.sleep(0.02)
-            self.assertEqual(c.get(path).json()["status"], "completed")
-            archive = c.get(path + "/download")
-            self.assertIn("manifest.csv", zipfile.ZipFile(BytesIO(archive.content)).namelist())
-            api.set_job_state(key, owner=owner + 1)
-            self.assertEqual(c.get(path).status_code, 404)
-            self.assertEqual(c.get(path + "/download").status_code, 404)
-            api.set_job_state(key, expires=0)
-            api.expire_jobs()
+            self.assertFalse(api.app.state.active_users)
             self.assertFalse((api.JOB_ROOT / key).exists())
+            return key
+
+    def test_preserve_list_download_delete(self):
+        c = self.client
+        c.post("/auth/login", json=self.admin)
+        key = self.submit_batch()
+        path = "/v1/batch/jobs/" + key
+        archive = api.result_path(api.app, key)
+        self.assertTrue(archive.exists())
+        with api.JOB_STORE_LOCK:
+            self.assertNotIn(key, api.JOB_STORE)
+        with accounts.connect() as db:
+            db.execute(
+                "UPDATE bv_batch_results SET finished_at=now()-interval '7 days' WHERE job_id=%s", (key,)
+            )
+        api.forget_failed_jobs()
+        accounts.migrate()
+        c.post("/auth/logout")
+        c.post("/auth/login", json=self.admin)
+        result = c.get("/v1/batch/jobs").json()["items"][0]
+        self.assertEqual(result["job_id"], key)
+        self.assertEqual(result["csv_name"], "合成.csv")
+        self.assertEqual(result["size_bytes"], archive.stat().st_size)
+        self.assertEqual(c.get(path).json()["status"], "completed")
+        download = c.get(path + "/download")
+        self.assertEqual(archive.read_bytes(), download.content)
+        self.assertIn("manifest.csv", zipfile.ZipFile(BytesIO(download.content)).namelist())
+
+        other = {"username": "other", "password": secrets.token_urlsafe(18)}
+        c.post("/auth/register", json=other)
+        uid = next(row["id"] for row in c.get("/admin/users").json() if row["username"] == "other")
+        c.post(f"/admin/users/{uid}", json={"status": "approved"})
+        c.cookies.clear()
+        self.assertEqual(c.post("/auth/login", json=other).status_code, 200)
+        self.assertEqual(c.get("/v1/batch/jobs").json()["items"], [])
+        self.assertEqual(c.get(path).status_code, 404)
+        self.assertEqual(c.get(path + "/download").status_code, 404)
+        self.assertEqual(c.delete(path).status_code, 404)
+        self.assertTrue(archive.exists())
+        c.cookies.clear()
+        c.post("/auth/login", json=self.admin)
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            self.assertEqual(c.delete(path).status_code, 500)
+        self.assertEqual(c.get(path + "/download").status_code, 200)
+        self.assertEqual(c.delete(path).status_code, 200)
+        self.assertFalse(archive.exists())
+        self.assertEqual(c.get(path + "/download").status_code, 404)
+        self.assertEqual(c.get(path).status_code, 404)
+        self.assertEqual(c.delete(path).status_code, 404)
+        self.assertEqual(c.get("/v1/batch/jobs").json()["items"], [])
+
+    def test_incomplete_results_are_not_published(self):
+        c = self.client
+        c.post("/auth/login", json=self.admin)
+        with self.assertLogs("api", level="ERROR"):
+            key = self.submit_batch(fail=True)
+        path = "/v1/batch/jobs/" + key
+        self.assertEqual(c.get(path).json()["status"], "failed")
+        self.assertEqual(c.delete(path).status_code, 409)
+        self.assertEqual(c.get(path + "/download").status_code, 409)
+        self.assertEqual(c.get("/v1/batch/jobs").json()["items"], [])
+        self.assertFalse(api.result_path(api.app, key).exists())
+        self.assertFalse(api.result_path(api.app, key).with_suffix(".partial").exists())
+        api.set_job_state(key, failed_at=0)
+        api.forget_failed_jobs()
+        self.assertEqual(c.get(path).status_code, 404)
 
     def test_password_and_request_limits(self):
         c = self.client

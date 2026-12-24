@@ -292,6 +292,19 @@
     .account strong { margin-right:auto; color:var(--success); overflow-wrap:anywhere }
     .account button, #users button { font-size:0.9rem; padding:8px 15px }
     button.secondary { color:var(--ink); background:#ede5d5 }
+    .account a { color:#24493d; font-weight:700 }
+    #results { grid-column:1 / -1; min-width:0 }
+    #results h2 { margin:0 auto 0 0 }
+    #results .actions { margin:0 }
+    #results button, #results a { font-size:0.9rem; padding:8px 14px }
+    #results .download-link { display:inline-flex }
+    #results .remove { color:var(--error); background:#f9e9df }
+    #results .result-row { padding:14px 0; border-top:1px solid var(--line) }
+    .result-details { flex:1 1 260px; overflow-wrap:anywhere }
+    #result-message { color:var(--success); font-size:0.95rem }
+    #result-message[data-error="true"] { color:var(--error) }
+    #result-pages { justify-content:center }
+    #result-pages[hidden] { display:none }
     #admin { margin:20px 28px 0 }
     #users .actions { padding:12px 0; border-top:1px solid var(--line) }
     #users span { flex:1 1 230px; overflow-wrap:anywhere }
@@ -314,6 +327,7 @@
     <section class="hero">
       <div class="account">
         <strong id="username"></strong>
+        <a href="#results">我的合成結果</a>
         <button type="button" id="manage" hidden aria-expanded="false" aria-controls="admin">帳號管理</button>
         <button type="button" class="secondary" id="logout">登出</button>
       </div>
@@ -403,10 +417,25 @@ intro,今天天氣真好
 alert,冷氣團南下 北部轉涼白天氣溫降八度
 demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
       </section>
+
+      <section id="results" class="card" aria-labelledby="results-title">
+        <div class="actions">
+          <h2 id="results-title">我的合成結果</h2>
+          <button class="secondary" type="button" id="refresh-results">重新整理</button>
+        </div>
+        <p class="hint">已完成的 ZIP 會保留到你手動刪除。重新登入或服務重啟後，仍可在這裡下載。</p>
+        <p id="result-message" role="status"></p>
+        <div id="result-list"></div>
+        <div id="result-pages" class="actions" hidden>
+          <button type="button" class="secondary" id="previous-results">上一頁</button>
+          <span class="hint" id="result-page"></span>
+          <button type="button" class="secondary" id="next-results">下一頁</button>
+        </div>
+      </section>
     </section>
 
     <section class="footer">
-      ZIP 包含 WAV 與 <code>manifest.csv</code>。結果僅暫存一小時，服務重啟時會失效，請及時保存。
+      ZIP 包含 WAV 與 <code>manifest.csv</code>。參考音檔會在工作結束時清除。
     </section>
   </main>
 
@@ -435,7 +464,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     }
 
     function resetDownload() {
-      if (downloadLink.href) URL.revokeObjectURL(downloadLink.href);
+      delete downloadLink.dataset.jobId;
       downloadLink.style.display = "none";
       downloadLink.removeAttribute("href");
     }
@@ -527,6 +556,87 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
 
       return response.json();
     }
+
+    const resultsList = document.getElementById("result-list");
+    const resultMessage = document.getElementById("result-message");
+    const previousResults = document.getElementById("previous-results");
+    const nextResults = document.getElementById("next-results");
+    let resultsOffset = 0;
+    let resultsRequest = 0;
+
+    function resultNotice(text, error = false) {
+      resultMessage.textContent = text;
+      resultMessage.dataset.error = String(error);
+    }
+
+    function resultRow(item) {
+      const row = document.createElement("div");
+      row.className = "actions result-row";
+      const details = document.createElement("div");
+      details.className = "result-details";
+      const name = document.createElement("strong");
+      name.textContent = item.csv_name;
+      const meta = document.createElement("div");
+      meta.className = "hint";
+      const date = new Date(item.finished_at).toLocaleString("zh-TW", {hour12:false});
+      const size = item.size_bytes < 1048576
+        ? Math.ceil(item.size_bytes / 1024) + " KiB"
+        : (item.size_bytes / 1048576).toFixed(1) + " MiB";
+      meta.textContent = [date, item.total + " 筆", size].join(" · ");
+      details.append(name, meta);
+      const download = document.createElement("a");
+      download.className = "download-link";
+      download.textContent = "下載 ZIP";
+      download.href = "/v1/batch/jobs/" + item.job_id + "/download";
+      download.download = "";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "remove";
+      remove.textContent = "刪除";
+      remove.onclick = async () => {
+        if (!confirm("確定要刪除「" + item.csv_name + "」於 " + date +
+          " 完成的 ZIP 嗎？刪除後無法從本站復原，已下載的檔案不受影響。")) return;
+        remove.disabled = true;
+        try {
+          await fetchJson("/v1/batch/jobs/" + item.job_id, {method:"DELETE"});
+          if (downloadLink.dataset.jobId === item.job_id) {
+            resetDownload();
+            setStatus("");
+          }
+          row.remove();
+          await loadResults(resultsOffset, "已刪除「" + item.csv_name + "」的合成結果。");
+        } catch (error) {
+          resultNotice(error.message, true);
+          remove.disabled = false;
+        }
+      };
+      row.append(details, download, remove);
+      return row;
+    }
+
+    async function loadResults(offset = 0, notice = "") {
+      const request = ++resultsRequest;
+      try {
+        const page = await fetchJson("/v1/batch/jobs?offset=" + offset);
+        if (request !== resultsRequest) return;
+        if (offset && !page.items.length) return loadResults(offset - 10, notice);
+        resultsOffset = offset;
+        resultsList.replaceChildren(...page.items.map(resultRow));
+        if (!page.items.length) resultsList.textContent = "目前沒有已完成的合成結果。";
+        resultNotice(notice);
+        document.getElementById("result-pages").hidden = !offset && !page.has_more;
+        document.getElementById("result-page").textContent = "第 " + (offset / 10 + 1) + " 頁";
+        previousResults.disabled = offset === 0;
+        nextResults.disabled = !page.has_more;
+      } catch (error) {
+        if (request === resultsRequest) resultNotice(notice + "無法更新清單，請重新整理。", true);
+      }
+    }
+
+    document.getElementById("refresh-results").onclick = () => loadResults();
+    previousResults.onclick = () => loadResults(resultsOffset - 10);
+    nextResults.onclick = () => loadResults(resultsOffset + 10);
+    loadResults();
 
     async function wait(ms) {
       return new Promise((resolve) => setTimeout(resolve, ms));
@@ -640,18 +750,12 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
           throw new Error(job.error || "批次工作未成功完成。");
         }
 
-        const downloadResponse = await fetch(job.download_url);
-        if (!downloadResponse.ok) {
-          throw new Error(`下載結果失敗，HTTP ${downloadResponse.status}`);
-        }
-
-        const blob = await downloadResponse.blob();
-        const url = URL.createObjectURL(blob);
-        downloadLink.href = url;
+        downloadLink.href = job.download_url;
+        downloadLink.dataset.jobId = job.job_id;
         downloadLink.style.display = "inline-flex";
         downloadLink.click();
-        await refreshRuntimeStatus();
-        setStatus("批次合成完成，ZIP 已準備好下載。", "success");
+        setStatus("批次合成完成，ZIP 已儲存至「我的合成結果」。", "success");
+        await Promise.all([refreshRuntimeStatus(), loadResults()]);
       } catch (error) {
         await refreshRuntimeStatus();
         setStatus(error.message || "批次合成失敗。", "error");

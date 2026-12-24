@@ -16,6 +16,7 @@
 !web/
 web/**
 !web/*.html
+!web/csv-sample.csv
 !data/
 data/**
 !data/example.wav

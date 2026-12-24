@@ -2,7 +2,6 @@ import argparse
 import os
 import sys
 import re
-from functools import partial
 import time
 
 import torch
@@ -19,96 +18,33 @@ from cosyvoice.cli.frontend import CosyVoiceFrontEnd
 from cosyvoice.cli.model import CosyVoiceModel
 from cosyvoice.cli.cosyvoice import CosyVoice
 from cosyvoice.utils.file_utils import load_wav
-from cosyvoice.utils.frontend_utils import (contains_chinese, replace_blank, replace_corner_mark,remove_bracket, spell_out_number, split_paragraph)
-from utils.word_utils import word_to_dataset_frequency, char2phn, always_augment_chars
+from cosyvoice.utils.frontend_utils import contains_chinese, replace_blank, replace_corner_mark, remove_bracket, spell_out_number
+from utils.utterance import SAMPLE_RATE, get_bopomofo_rare, normalize_annotated, render_speech, sentences
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append('{}/third_party/Matcha-TTS'.format(ROOT_DIR))
 
 ####new normalize
 class CustomCosyVoiceFrontEnd(CosyVoiceFrontEnd):
-    def text_normalize_new(self,text, split=False):
-        text = text.strip()
-        def split_by_brackets(input_string):
-            # Use regex to find text inside and outside the brackets
-            inside_brackets = re.findall(r'\[(.*?)\]', input_string)
-            outside_brackets = re.split(r'\[.*?\]', input_string)
-            
-            # Filter out empty strings from the outside list (result of consecutive brackets)
-            outside_brackets = [part for part in outside_brackets if part]
-            
-            return inside_brackets, outside_brackets
-        
-        def text_normalize_no_split(text, is_last=False):
-            text = text.strip()
-            text_is_terminated = text[-1] == "。"
-            if contains_chinese(text):
-                #print(text)
-                if self.use_ttsfrd:
-                    text = self.frd.get_frd_extra_info(text, 'input')
-                else:
-                    text = self.zh_tn_model.normalize(text)
-                if not text_is_terminated and not is_last:
-                    text = text[:-1]
-                #print(text)
-                text = text.replace("\n", "")
-                text = replace_blank(text)
-                text = replace_corner_mark(text)
-                text = text.replace(".", "、")
-                #print(text)
-                text = text.replace(" - ", "，")
-                #print(text)
-                text = remove_bracket(text)
-                #print(text)
-                text = re.sub(r'[，,]+$', '。', text)
-                #print(text)
+    def text_normalize_new(self, text, split=False):
+        def normalize_part(part):
+            chinese = contains_chinese(part)
+            if self.use_ttsfrd:
+                normalized = self.frd.get_frd_extra_info(part, "input")
+            elif chinese:
+                normalized = self.zh_tn_model.normalize(part)
             else:
-                if self.use_ttsfrd:
-                    text = self.frd.get_frd_extra_info(text, 'input')
-                else:
-                    text = self.en_tn_model.normalize(text)
-                text = spell_out_number(text, self.inflect_parser)
-            return text
-        
-        def join_interleaved(outside, inside):
-            # Ensure the number of parts match between outside and inside
-            result = []
-            
-            # Iterate and combine alternating parts
-            for o, i in zip(outside, inside):
-                result.append(o + '[' + i + ']')
-            
-            # Append any remaining part (if outside is longer than inside)
-            if len(outside) > len(inside):
-                result.append(outside[-1])
-            
-            return ''.join(result)
-        inside_brackets, outside_brackets = split_by_brackets(text)
-        #print("io",inside_brackets, outside_brackets)
-        #text = re.sub(r'(\[[^\]]*\])(.*?)', normalize_outside_brackets, text)
-        #print(text)
-        for n in range(len(outside_brackets)):
-            e_out = text_normalize_no_split(outside_brackets[n],is_last = n == len(outside_brackets) - 1)
-            outside_brackets[n] = e_out
-            
-        text = join_interleaved(outside_brackets, inside_brackets)
-        #print()
-            
-        # if contains_chinese(text):
-        #     texts = [i for i in split_paragraph(
-        #         text, partial(self.tokenizer.encode, allowed_special=self.allowed_special),
-        #         "zh", token_max_n=80, token_min_n=60, merge_len=20, comma_split=False
-        #     )]
-        # else:
-        #     texts = [i for i in split_paragraph(
-        #         text, partial(self.tokenizer.encode, allowed_special=self.allowed_special),
-        #         "en", token_max_n=80, token_min_n=60, merge_len=20, comma_split=False
-        #     )]
+                normalized = self.en_tn_model.normalize(part)
+            if not chinese:
+                return spell_out_number(normalized, self.inflect_parser)
+            normalized = replace_blank(normalized.replace("\n", "").strip())
+            normalized = replace_corner_mark(normalized)
+            normalized = remove_bracket(normalized.replace(".", "、").replace(" - ", "，"))
+            return re.sub(r"[，,]+$", "。", normalized)
 
-        if split is False:
-            return text
-        return texts
-    
+        normalized = normalize_annotated(text, normalize_part)
+        return sentences(normalized) if split else normalized
+
     def frontend_zero_shot(self, tts_text, prompt_text, prompt_speech_16k):
         tts_text_token, tts_text_token_len = self._extract_text_token(tts_text)
         prompt_text_token, prompt_text_token_len = self._extract_text_token(prompt_text)
@@ -264,17 +200,14 @@ class CustomCosyVoice:
         return {'tts_speech': torch.concat(tts_speeches, dim=1)}
         
     def inference_zero_shot_no_normalize(self, tts_text, prompt_text, prompt_speech_16k):
-        prompt_text = prompt_text
-        tts_speeches = []
-        for i in re.split(r'(?<=[？！。.?!])\s*', tts_text):
-            if not len(i):
-                continue
-            print("Synthesizing:",i)
-            model_input = self.frontend.frontend_zero_shot(i, prompt_text, prompt_speech_16k)
-            model_output = self.model.inference(**model_input)
-            tts_speeches.append(model_output['tts_speech'])
-        return {'tts_speech': torch.concat(tts_speeches, dim=1)}
-        
+        def render(sentence):
+            # Each inference updates text_len in-place, so retries need fresh inputs.
+            inputs = self.frontend.frontend_zero_shot(sentence, prompt_text, prompt_speech_16k)
+            return self.model.inference(**inputs)["tts_speech"]
+
+        retry = os.getenv("TTS_RETRY_ACTIVE_END", "true").strip().lower() in {"1", "true", "yes", "on"}
+        return {"tts_speech": render_speech(tts_text, render, retry_active_end=retry)}
+
 ####wav2text
 def transcribe_audio(audio_file):
     #model = whisper.load_model("base")
@@ -290,39 +223,6 @@ def transcribe_audio(audio_file):
     converter = opencc.OpenCC('s2t')
     traditional_text = converter.convert(result["text"])
     return traditional_text
-
-def get_bopomofo_rare(text, converter):
-    res = converter(text)
-    text_w_bopomofo = [x for x in zip(list(text), res[0])]
-    reconstructed_text = ""
-    
-    for i in range(len(text_w_bopomofo)):
-        t = text_w_bopomofo[i]
-        try:
-            next_t_char = text_w_bopomofo[i+1][0]
-        except:
-            next_t_char = None
-        #print(t[0], word_to_dataset_frequency[t[0]], t[1])
-        
-        if word_to_dataset_frequency[t[0]] < 500 and t[1] != None and next_t_char != '[':
-            # Add the char and the pronunciation
-            reconstructed_text += t[0] + f"[:{t[1]}]"
-        
-        elif len(char2phn[t[0]]) >= 2:
-            if t[1] != char2phn[t[0]][0] and (word_to_dataset_frequency[t[0]] < 10000 or t[0] in always_augment_chars) and next_t_char != '[':  # Not most common pronunciation
-                # Add the char and the pronunciation
-                reconstructed_text += t[0] + f"[:{t[1]}]"
-            else:
-                reconstructed_text += t[0]
-            #print("DEBUG, multiphone char", t[0], char2phn[t[0]])
-        else:
-            # Add only the char
-            reconstructed_text += t[0]
-    
-    #print("Reconstructed:", reconstructed_text)
-    return reconstructed_text
-
-import re
 
 def parse_transcript(text, end):
     pattern = r"<\|(\d+\.\d+)\|>([^<]+)<\|(\d+\.\d+)\|>"
@@ -384,8 +284,8 @@ def single_inference(speaker_prompt_audio_path, content_to_synthesize, output_pa
     output = cosyvoice.inference_zero_shot_no_normalize(content_to_synthesize_bopomo, speaker_prompt_text_transcription_bopomo, prompt_speech_16k)
     end = time.time()
     print("Elapsed time:",end - start)
-    print("Generated audio length:", output['tts_speech'].shape[1]/22050, "seconds")
-    torchaudio.save(output_path, output['tts_speech'], 22050)
+    print("Generated audio length:", output['tts_speech'].shape[1]/SAMPLE_RATE, "seconds")
+    torchaudio.save(output_path, output['tts_speech'], SAMPLE_RATE)
     print(f"Generated voice saved to {output_path}")
 
 def main():

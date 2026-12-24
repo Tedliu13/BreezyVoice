@@ -13,7 +13,7 @@ import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -105,7 +105,7 @@ def normalize_text(cosyvoice: CustomCosyVoice, text: str) -> str:
 
 
 def to_bopomofo(cosyvoice: CustomCosyVoice, bopomofo_converter: G2PWConverter, text: str) -> str:
-    from single_inference import get_bopomofo_rare
+    from utils.utterance import get_bopomofo_rare
     normalized_text = normalize_text(cosyvoice, text)
     return get_bopomofo_rare(normalized_text, bopomofo_converter)
 
@@ -143,9 +143,21 @@ def synthesize_wav_bytes(
         prompt_speech_16k,
     )
     import torchaudio
+
+    from utils.utterance import SAMPLE_RATE
+
     audio_buffer = BytesIO()
-    torchaudio.save(audio_buffer, output["tts_speech"], 22050, format="wav")
+    torchaudio.save(audio_buffer, output["tts_speech"], SAMPLE_RATE, format="wav")
     return audio_buffer.getvalue()
+
+
+def write_manifest(archive: zipfile.ZipFile, rows: list[dict[str, str]]) -> None:
+    # Excel uses the BOM to detect UTF-8 when opening a CSV directly.
+    manifest = StringIO(newline="")
+    writer = csv.writer(manifest)
+    writer.writerow(("filename", "text"))
+    writer.writerows((f"{row['filename']}.wav", row["text"]) for row in rows)
+    archive.writestr("manifest.csv", manifest.getvalue().encode("utf-8-sig"))
 
 
 def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
@@ -157,7 +169,7 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
             detail="CSV must be UTF-8 encoded.",
         ) from exc
 
-    reader = csv.DictReader(decoded.splitlines())
+    reader = csv.DictReader(StringIO(decoded, newline=""))
     if not reader.fieldnames:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -500,7 +512,6 @@ def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
         )
 
         with zipfile.ZipFile(partial, "x", compression=zipfile.ZIP_DEFLATED) as zip_file:
-            manifest_rows = ["filename,text"]
             for index, row in enumerate(job["rows"], start=1):
                 set_job_state(
                     job_id,
@@ -515,12 +526,10 @@ def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
                     app.state.bopomofo_converter,
                 )
                 zip_file.writestr(f"{row['filename']}.wav", wav_bytes)
-                escaped_text = row["text"].replace('"', '""')
-                manifest_rows.append(f'{row["filename"]}.wav,"{escaped_text}"')
                 set_job_state(job_id, completed=index)
                 touch_runtime(app)
                 record_converted_files(app, 1)
-            zip_file.writestr("manifest.csv", "\n".join(manifest_rows).encode("utf-8"))
+            write_manifest(zip_file, job["rows"])
 
         publish_result(app, job_id, job, partial)
     except Exception as exc:  # noqa: BLE001 - terminate the job without logging private input
@@ -587,6 +596,11 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 @app.get("/", include_in_schema=False)
 async def index(request: Request):
     return FileResponse(WEB_DIR / ("index.html" if request.state.user else "login.html"))
+
+
+@router.get("/batch/csv-sample.csv")
+def download_csv_sample():
+    return FileResponse(WEB_DIR / "csv-sample.csv", media_type="text/csv", filename="csv-sample.csv")
 
 
 @router.get("/runtime/status", response_model=RuntimeStatusResponse)
@@ -667,7 +681,6 @@ def batch_speech_endpoint(
 
         zip_buffer = BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
-            manifest_rows = ["filename,text"]
             for row in rows:
                 wav_bytes = synthesize_wav_bytes(
                     request.app.state.cosyvoice,
@@ -677,10 +690,8 @@ def batch_speech_endpoint(
                     request.app.state.bopomofo_converter,
                 )
                 zip_file.writestr(f"{row['filename']}.wav", wav_bytes)
-                escaped_text = row["text"].replace('"', '""')
-                manifest_rows.append(f'{row["filename"]}.wav,"{escaped_text}"')
                 touch_runtime(request.app)
-            zip_file.writestr("manifest.csv", "\n".join(manifest_rows).encode("utf-8"))
+            write_manifest(zip_file, rows)
 
         zip_buffer.seek(0)
         record_usage(request.app, converted_files=len(rows))

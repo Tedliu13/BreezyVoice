@@ -293,6 +293,10 @@
     .account button, #users button { font-size:0.9rem; padding:8px 15px }
     button.secondary { color:var(--ink); background:#ede5d5 }
     .account a { color:#24493d; font-weight:700 }
+    .sample-header { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px }
+    .sample-header h2 { margin:0 }
+    .sample-header a { display:inline-flex; align-items:center; gap:6px; font-weight:700;
+      font-size:0.9rem; color:#24493d; text-underline-offset:3px }
     #results { grid-column:1 / -1; min-width:0 }
     #results h2 { margin:0 auto 0 0 }
     #results .actions { margin:0 }
@@ -357,7 +361,6 @@
         <div class="field">
           <label for="batch-csv">批次 CSV</label>
           <input id="batch-csv" name="batch_csv" type="file" accept=".csv,text/csv" required>
-          <div class="hint">支援欄位：`text`、`content_to_synthesize`、`content`、`input`。可選檔名欄位：`filename`、`output_audio_filename`、`output_filename`、`id`、`name`。</div>
         </div>
 
         <div class="actions">
@@ -410,8 +413,15 @@
       </section>
 
       <section class="card">
-        <h2>CSV 範例</h2>
-        <div class="hint">最簡單的格式只要有一個文字欄位即可。若你要自訂輸出檔名，可以多放一個 `filename` 欄位。</div>
+        <div class="sample-header">
+          <h2>CSV 範例</h2>
+          <a href="/v1/batch/csv-sample.csv" download="csv-sample.csv">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+            </svg>範例下載
+          </a>
+        </div>
+        <div class="hint">下載後，換掉 <code>text</code> 欄的文字即可。若要自訂檔名，可依下方範例加上 <code>filename</code> 欄。</div>
         <div class="template">filename,text
 intro,今天天氣真好
 alert,冷氣團南下 北部轉涼白天氣溫降八度

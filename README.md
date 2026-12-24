@@ -13,6 +13,14 @@
 
 部署前可在開發環境執行 `docker compose config --quiet` 和 `docker compose build`。需提供測試用 `DATABASE_URL`。正式環境由管理者在 Coolify 設定，不要把帳密提交至 Git。
 
+### WAV 句尾處理
+
+網站批次、單筆 API 及命令列共用相同流程。若合成文字缺少句末標點，系統會在推論前補上句號。已指定的注音會保留，注音預測長度異常時改用完整原文。這些調整不改寫 CSV 的原文或參考音檔。
+
+如果最後 40 毫秒仍有持續且明顯的音量，系統預設會重試最後一句一次。只有新版本多出一段有效訊號、結尾較安靜且長度合理才會採用。可在環境變數設 `TTS_RETRY_ACTIVE_END=false` 關閉重試。最後在每個 WAV 末端加 0.3 秒靜音，保留原有取樣。此檢查無法辨識實際說出的文字，若模型提前停在前一個字並已安靜收尾，仍可能漏念。
+
+變更只適用於重新合成的檔案。舊 ZIP 繼續保留，命令列批次若已有同名 WAV 會跳過，重測請指定新的輸出目錄。
+
 ## 上游專案介紹
 
 BreezyVoice is a voice-cloning text-to-speech system specifically adapted for Taiwanese Mandarin, highlighting phonetic control abilities via auxiliary 注音 (bopomofo) inputs. BreezyVoice is partially derived from [CosyVoice](https://github.com/FunAudioLLM/CosyVoice). BreezyVoice is part of the [Breeze2 family](https://huggingface.co/collections/MediaTek-Research/breeze2-family-67863158443a06a72dd29900)
@@ -159,6 +167,8 @@ python batch_inference.py \
 
 ## 網站與 API
 
+登入後點選「CSV 範例」旁的「範例下載」，開啟 `csv-sample.csv`，將 `text` 欄的三筆範例換成需要合成的文字，另存為 CSV UTF-8。新 ZIP 的 `manifest.csv` 使用 UTF-8 BOM，方便直接用 Excel 開啟。舊 ZIP 如遇亂碼，可在 Excel 的「資料」選擇「從文字/CSV」，指定 UTF-8 匯入，無須重新合成。
+
 網站呼叫 `POST /v1/batch/jobs` 建立工作，輪詢進度後下載含 WAV 和 `manifest.csv` 的 ZIP。CSV 文字欄可命名為 `text`、`content_to_synthesize`、`content` 或 `input`。可選檔名欄為 `filename`、`output_audio_filename`、`output_filename`、`id` 或 `name`。
 
 ```csv
@@ -172,7 +182,7 @@ intro,今天天氣真好
 
 ### 開發測試
 
-使用獨立虛擬環境，並將 `BV_TEST_DATABASE_URL` 設為可建立 schema 的拋棄式 PostgreSQL 18 測試庫。測試會新增隨機命名的 schema，請勿指向正式資料庫。未提供時只執行不需資料庫的測試。
+使用獨立虛擬環境，並將 `BV_TEST_DATABASE_URL` 設為可建立 schema 的拋棄式 PostgreSQL 18 測試庫。測試會新增隨機命名的 schema，請勿指向正式資料庫。未提供時只執行不需資料庫的測試。波形測試需要 torch 和 torchaudio，使用現有的 `data/example.wav` 檢查末段重試與 WAV 讀寫，未安裝時會略過。
 
 ```sh
 python -m pip install -r requirements-web.txt httpx

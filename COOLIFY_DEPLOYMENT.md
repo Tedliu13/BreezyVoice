@@ -29,6 +29,7 @@
 | `ADMIN_PASSWORD` | 初次建帳必填，秘密值。12 到 128 字元，建議密碼管理器產生獨立長密碼 |
 | `MODEL_PATH` | 選填，預設 MediaTek-Research/BreezyVoice。只允許管理者指定可信任模型，載入 YAML 和權重會執行模型程式 |
 | `SPEAKER_PROMPT_AUDIO_PATH`、`SPEAKER_PROMPT_TEXT_TRANSCRIPTION` | 選填，單筆 API 預設示例音檔及逐字稿，兩者須相符。詳見 .env.example |
+| `TTS_RETRY_ACTIVE_END` | 選填，預設 true。最後 40 毫秒仍有明顯聲音時最多重試最後一句一次，單句工作最壞情況需推論兩次。設 false 可關閉重試 |
 | `PRELOAD_MODEL` | 選填，預設 false，首次請求才下載模型。預載時須依下載時間調整健康檢查寬限期 |
 | `IDLE_UNLOAD_SECONDS` | 選填，預設 600 秒，0 表示保持載入 |
 
@@ -48,6 +49,16 @@
 預設採 CPU，適用未分配 GPU 的共用主機，處理速度須實測。僅在管理者已核准 NVIDIA 裝置與相容驅動時，才使用 **兩檔合併**的 GPU 設定。開發環境可用 `docker compose -f docker-compose.yaml -f compose.gpu.yaml config` 核對，合併後建置 cu124 版本並要求一張 GPU。若 Coolify 只讀單一檔案，須在另行審核的部署分支將 override 合入主檔。不要單獨指定 override 或手動在正式 VM 啟動 Compose。
 
 建置需要 Ubuntu、PyPI、PyTorch 與 ModelScope 套件來源。首次合成需要 Hugging Face 模型、g2pW 及其 tokenizer。保留 Python 3.10 是為了相容 ttsfrd 的 cp310 Linux wheel，使用 Ubuntu 22.04 發行版套件。升級前須驗證語音前處理和模型載入。預設模型固定於 [e33b502](https://huggingface.co/MediaTek-Research/BreezyVoice/commit/e33b502e0ac21c16b0ee0d00df66ac3fa737393d)。上游程式比對基準為 [d592c9d](https://github.com/mtkresearch/BreezyVoice/commit/d592c9d3e8927a0f53f68616387060dcd32a05ea)。
+
+### CSV 驗收
+
+範例檔 `web/csv-sample.csv` 隨映像打包，無需新增環境變數或掛載。更新時需保留 `.dockerignore` 的單檔例外。部署後以一般帳號點選「範例下載」，確認可取得三筆文字，未登入存取 `/v1/batch/csv-sample.csv` 應回 401。使用範例檔測試合成，以 Excel 開啟新 ZIP 中的 `manifest.csv` 核對中文。同步與背景批次都使用 UTF-8 BOM 及 CRLF，不回寫舊 ZIP。
+
+### 句尾驗收
+
+本次變更無新增資料表或掛載。每個新 WAV 末端附加 6,615 個 22,050 Hz 靜音取樣，未壓縮單聲道 16 位元 PCM 每檔增加約 13 KiB。既有 ZIP 不會重新處理。
+
+管理者部署測試版本後，以同一參考音檔及逐字稿分別合成「今天天氣真好」、「今天天氣真好。」、「今天天氣真好[:ㄏㄠ3]」及原先有問題的句子。各測數次，下載單筆 WAV 和批次 ZIP，確認最後一字完整、沒有漏讀或重複，並比較開關重試的耗時。播放檔尾安靜、健康檢查成功都無法證明最後一字正確。
 
 ## 4. 掛載與資料保存
 

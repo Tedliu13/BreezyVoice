@@ -1,12 +1,14 @@
 """Integration tests use a fresh schema in an explicitly selected disposable DB."""
 
+import codecs
+import csv
 import os
 import secrets
 import tempfile
 import time
 import unittest
 import zipfile
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,6 +28,7 @@ class BoundaryTests(unittest.TestCase):
             "/v1/runtime/status",
             "/admin/users",
             "/auth/me",
+            "/v1/batch/csv-sample.csv",
             "/v1/batch/jobs",
             "/v1/batch/jobs/test",
             "/v1/batch/jobs/test/download",
@@ -41,10 +44,21 @@ class BoundaryTests(unittest.TestCase):
         )
         self.assertEqual(client.delete("/v1/batch/jobs/test").status_code, 403)
 
+    def test_manifest_escapes_text_and_preserves_newlines(self):
+        rows = api.parse_batch_rows('text\r\n"氣溫, ""偏低""\r\n請保暖"\r\n'.encode())
+        output = BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            api.write_manifest(archive, rows)
+        with zipfile.ZipFile(output) as archive:
+            raw = archive.read("manifest.csv")
+        self.assertTrue(raw.startswith(codecs.BOM_UTF8 + b"filename,text\r\n"))
+        parsed = list(csv.DictReader(StringIO(raw.decode("utf-8-sig"), newline="")))
+        self.assertEqual(parsed, [{"filename": "row-001.wav", "text": '氣溫, "偏低"\r\n請保暖'}])
+
     def test_batch_limits(self):
-        for csv in ["text\n" + "x\n" * 101, "text\n" + "z" * 501]:
+        for payload in ["text\n" + "x\n" * 101, "text\n" + "z" * 501]:
             with self.assertRaises(api.HTTPException):
-                api.parse_batch_rows(csv.encode())
+                api.parse_batch_rows(payload.encode())
 
 
 @unittest.skipUnless(os.getenv("BV_TEST_DATABASE_URL"), "requires disposable PostgreSQL")
@@ -123,6 +137,39 @@ class AccountTests(unittest.TestCase):
         self.assertIsNone(accounts.session_user(admin_cookie))
         self.assertEqual(c.post("/auth/login", json=user).status_code, 403)
 
+    def test_download_sample_and_export_sync_manifest(self):
+        c = self.client
+        c.post("/auth/login", json=self.admin)
+        sample = c.get("/v1/batch/csv-sample.csv")
+        self.assertEqual(sample.status_code, 200)
+        self.assertIn('attachment; filename="csv-sample.csv"', sample.headers["content-disposition"])
+        self.assertEqual(sample.content, (api.WEB_DIR / "csv-sample.csv").read_bytes())
+        rows = api.parse_batch_rows(sample.content)
+        self.assertEqual(len(rows), 3)
+        with (
+            patch.object(api, "ensure_runtime"),
+            patch.object(api, "load_wav"),
+            patch.object(api, "to_bopomofo"),
+            patch.object(api, "synthesize_wav_bytes", return_value=b"mock"),
+        ):
+            api.app.state.cosyvoice = api.app.state.bopomofo_converter = None
+            response = c.post(
+                "/v1/batch/speech",
+                data={"speaker_prompt_text_transcription": "hello"},
+                files={
+                    "batch_csv": ("csv-sample.csv", sample.content),
+                    "speaker_prompt_audio": ("test.wav", b"test"),
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        with zipfile.ZipFile(BytesIO(response.content)) as archive:
+            raw = archive.read("manifest.csv")
+        self.assertTrue(raw.startswith(codecs.BOM_UTF8))
+        self.assertEqual(
+            [r["text"] for r in csv.DictReader(StringIO(raw.decode("utf-8-sig")))],
+            [r["text"] for r in rows],
+        )
+
     def test_busy_and_failure_recovery(self):
         c = self.client
         c.post("/auth/login", json=self.admin)
@@ -156,7 +203,7 @@ class AccountTests(unittest.TestCase):
                 "/v1/batch/jobs",
                 data={"speaker_prompt_text_transcription": "hello"},
                 files={
-                    "batch_csv": ("合成.csv", b"text\nhello"),
+                    "batch_csv": ("合成.csv", "text\n臺灣天氣".encode()),
                     "speaker_prompt_audio": ("test.wav", b"test"),
                 },
             )
@@ -194,7 +241,10 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(c.get(path).json()["status"], "completed")
         download = c.get(path + "/download")
         self.assertEqual(archive.read_bytes(), download.content)
-        self.assertIn("manifest.csv", zipfile.ZipFile(BytesIO(download.content)).namelist())
+        with zipfile.ZipFile(BytesIO(download.content)) as downloaded_zip:
+            raw = downloaded_zip.read("manifest.csv")
+        self.assertTrue(raw.startswith(codecs.BOM_UTF8))
+        self.assertEqual(raw.decode("utf-8-sig"), "filename,text\r\nrow-001.wav,臺灣天氣\r\n")
 
         other = {"username": "other", "password": secrets.token_urlsafe(18)}
         c.post("/auth/register", json=other)

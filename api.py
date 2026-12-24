@@ -1,9 +1,12 @@
-# OpenAI API Spec. Reference: https://platform.openai.com/docs/api-reference/audio/createSpeech
+from __future__ import annotations
 
+# OpenAI API Spec. Reference: https://platform.openai.com/docs/api-reference/audio/createSpeech
 import csv
 import json
+import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -12,25 +15,36 @@ import zipfile
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import onnxruntime
-import torchaudio
-from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, StreamingResponse
-from g2pw import G2PWConverter
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
 
-from cosyvoice.utils.file_utils import load_wav
-from single_inference import CustomCosyVoice, get_bopomofo_rare
+import accounts
+
+if TYPE_CHECKING:
+    from g2pw import G2PWConverter
+
+    from single_inference import CustomCosyVoice
+
+
+def load_wav(*args):
+    from cosyvoice.utils.file_utils import load_wav as load
+    return load(*args)
 
 
 class Settings(BaseSettings):
-    api_key: str = Field(
-        default="", description="Specifies the API key used to authenticate the user."
-    )
-
     model_path: str = Field(
         default="MediaTek-Research/BreezyVoice",
         description="Specifies the model used for speech synthesis.",
@@ -52,14 +66,14 @@ class Settings(BaseSettings):
         description="Unload the TTS runtime after this many idle seconds. Set 0 to disable.",
     )
     stats_file_path: str = Field(
-        default="/root/.cache/huggingface/breezyvoice-stats.json",
+        default="./state/breezyvoice-stats.json",
         description="Path to the persistent stats file. Put this on a mounted volume if you want counters to survive restarts.",
     )
 
 
 class SpeechRequest(BaseModel):
     model: str = ""
-    input: str = Field(
+    input: str = Field(min_length=1, max_length=500,
         description="The content that will be synthesized into speech. You can include phonetic symbols if needed, though they should be used sparingly.",
         examples=["今天天氣真好"],
     )
@@ -85,26 +99,12 @@ class RuntimeStatusResponse(BaseModel):
     converted_files_count: int
 
 
-def require_api_key(request: Request) -> None:
-    expected_api_key = request.app.state.settings.api_key
-    if not expected_api_key:
-        return
-
-    auth_header = request.headers.get("authorization", "")
-    scheme, _, provided_api_key = auth_header.partition(" ")
-    if scheme.lower() != "bearer" or provided_api_key != expected_api_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid API key",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-
 def normalize_text(cosyvoice: CustomCosyVoice, text: str) -> str:
     return cosyvoice.frontend.text_normalize_new(text.strip(), split=False)
 
 
 def to_bopomofo(cosyvoice: CustomCosyVoice, bopomofo_converter: G2PWConverter, text: str) -> str:
+    from single_inference import get_bopomofo_rare
     normalized_text = normalize_text(cosyvoice, text)
     return get_bopomofo_rare(normalized_text, bopomofo_converter)
 
@@ -141,6 +141,7 @@ def synthesize_wav_bytes(
         prompt_text_bopomo,
         prompt_speech_16k,
     )
+    import torchaudio
     audio_buffer = BytesIO()
     torchaudio.save(audio_buffer, output["tts_speech"], 22050, format="wav")
     return audio_buffer.getvalue()
@@ -155,7 +156,7 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
             detail="CSV must be UTF-8 encoded.",
         ) from exc
 
-    reader = csv.DictReader(BytesIO(decoded.encode("utf-8")).read().decode("utf-8").splitlines())
+    reader = csv.DictReader(decoded.splitlines())
     if not reader.fieldnames:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -189,6 +190,8 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
             filename = sanitize_filename(row.get(filename_field) or f"row-{index:03d}")
         else:
             filename = f"row-{index:03d}"
+        if len(rows) >= 100 or len(text) > 500:
+            raise HTTPException(400, "每批最多 100 筆，每筆最多 500 字。")
         rows.append({"filename": filename, "text": text})
 
     if not rows:
@@ -200,6 +203,8 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
 
 
 def create_bopomofo_converter() -> G2PWConverter:
+    import onnxruntime
+    from g2pw import G2PWConverter
     original_inference_session = onnxruntime.InferenceSession
     available_providers = onnxruntime.get_available_providers()
     default_providers = ["CPUExecutionProvider"]
@@ -212,7 +217,7 @@ def create_bopomofo_converter() -> G2PWConverter:
 
     onnxruntime.InferenceSession = patched_inference_session
     try:
-        return G2PWConverter()
+        return G2PWConverter(model_dir=os.getenv("G2PW_DIR", "G2PWModel"))
     finally:
         onnxruntime.InferenceSession = original_inference_session
 
@@ -232,8 +237,8 @@ def load_persistent_stats(app: FastAPI) -> None:
 
     try:
         payload = json.loads(stats_path.read_text(encoding="utf-8"))
-    except Exception:
-        payload = {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Cannot load statistics. Restore the stats file before restarting.") from exc
 
     app.state.stats_file_path = stats_path
     app.state.usage_count = int(payload.get("usage_count", 0) or 0)
@@ -246,17 +251,15 @@ def save_persistent_stats(app: FastAPI) -> None:
         "usage_count": app.state.usage_count,
         "converted_files_count": app.state.converted_files_count,
     }
-    stats_path.write_text(
+    temp_path = stats_path.with_suffix(".tmp")
+    temp_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    temp_path.replace(stats_path)
 
 
 def ensure_runtime(app: FastAPI) -> None:
-    if getattr(app.state, "runtime_ready", False):
-        app.state.runtime_last_used = time.time()
-        return
-
     with app.state.runtime_lock:
         if getattr(app.state, "runtime_ready", False):
             app.state.runtime_last_used = time.time()
@@ -264,11 +267,18 @@ def ensure_runtime(app: FastAPI) -> None:
         set_runtime_status(app, "載入中")
         app.state.runtime_loading = True
         try:
-            app.state.cosyvoice = CustomCosyVoice(app.state.settings.model_path)
-            app.state.bopomofo_converter = create_bopomofo_converter()
+            from single_inference import CustomCosyVoice
+            model_path = app.state.settings.model_path
+            if model_path == "MediaTek-Research/BreezyVoice":
+                from huggingface_hub import snapshot_download
+                model_path = snapshot_download(model_path, revision="e33b502e0ac21c16b0ee0d00df66ac3fa737393d")
+            cosyvoice = CustomCosyVoice(model_path)
+            converter = create_bopomofo_converter()
             app.state.prompt_speech_16k = load_wav(
                 app.state.settings.speaker_prompt_audio_path, 16000
             )
+            app.state.cosyvoice = cosyvoice
+            app.state.bopomofo_converter = converter
             app.state.runtime_ready = True
             app.state.runtime_last_used = time.time()
             if app.state.active_users > 0:
@@ -305,6 +315,8 @@ def unload_runtime(app: FastAPI) -> None:
 
 def begin_usage(app: FastAPI) -> None:
     with app.state.metrics_lock:
+        if app.state.active_users:
+            raise HTTPException(429, "目前有合成工作進行中，請稍後再試。")
         app.state.active_users += 1
     app.state.runtime_last_used = time.time()
     if getattr(app.state, "runtime_ready", False):
@@ -351,6 +363,7 @@ def get_runtime_status_payload(app: FastAPI) -> RuntimeStatusResponse:
 
 def runtime_idle_monitor(app: FastAPI) -> None:
     while not getattr(app.state, "shutdown_requested", False):
+        expire_jobs()
         idle_unload_seconds = app.state.settings.idle_unload_seconds
         if idle_unload_seconds > 0 and getattr(app.state, "runtime_ready", False):
             if getattr(app.state, "active_users", 0) > 0:
@@ -368,10 +381,19 @@ JOB_ROOT = Path(tempfile.gettempdir()) / "breezyvoice-batch-jobs"
 JOB_ROOT.mkdir(parents=True, exist_ok=True)
 
 
-def get_job(job_id: str) -> dict[str, Any]:
+def expire_jobs():
+    with JOB_STORE_LOCK:
+        expired = [key for key, job in JOB_STORE.items() if job.get("expires", float("inf")) < time.time()]
+        for key in expired:
+            del JOB_STORE[key]
+    for key in expired:
+        shutil.rmtree(JOB_ROOT / key, ignore_errors=True)
+
+
+def get_job(job_id: str, owner: int) -> dict[str, Any]:
     with JOB_STORE_LOCK:
         job = JOB_STORE.get(job_id)
-    if job is None:
+    if job is None or job["owner"] != owner or job.get("expires", float("inf")) <= time.time():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Batch job not found.",
@@ -403,6 +425,7 @@ def set_job_state(job_id: str, **updates: Any) -> dict[str, Any]:
 
 
 def create_batch_job(
+    owner: int,
     csv_bytes: bytes,
     speaker_prompt_audio_bytes: bytes,
     speaker_prompt_audio_filename: str,
@@ -415,12 +438,15 @@ def create_batch_job(
 
     prompt_suffix = Path(speaker_prompt_audio_filename or "prompt.wav").suffix or ".wav"
     prompt_path = job_dir / f"prompt{prompt_suffix}"
-    prompt_path.write_bytes(speaker_prompt_audio_bytes)
-    csv_path = job_dir / "input.csv"
-    csv_path.write_bytes(csv_bytes)
+    try:
+        prompt_path.write_bytes(speaker_prompt_audio_bytes)
+    except OSError:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(507, "暫存空間不足，請稍後再試。") from None
 
     with JOB_STORE_LOCK:
         JOB_STORE[job_id] = {
+            "owner": owner,
             "status": "queued",
             "completed": 0,
             "total": len(rows),
@@ -435,11 +461,10 @@ def create_batch_job(
     return job_id
 
 
-def run_batch_job(app: FastAPI, job_id: str) -> None:
-    job = get_job(job_id)
+def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
+    job = get_job(job_id, owner)
     set_job_state(job_id, status="processing")
     try:
-        begin_usage(app)
         ensure_runtime(app)
         prompt_speech_16k = load_wav(job["prompt_path"], 16000)
         prompt_text_bopomo = to_bopomofo(
@@ -473,15 +498,19 @@ def run_batch_job(app: FastAPI, job_id: str) -> None:
             zip_file.writestr("manifest.csv", "\n".join(manifest_rows).encode("utf-8"))
 
         set_job_state(job_id, status="completed", current=job["total"])
-    except Exception as exc:
-        set_job_state(job_id, status="failed", error=str(exc))
+    except Exception as exc:  # noqa: BLE001 - terminate the job without logging private input
+        logging.getLogger(__name__).error("Batch synthesis failed (%s)", type(exc).__name__)
+        set_job_state(job_id, status="failed", error="合成失敗，請檢查音檔與文字或聯絡管理員。")
     finally:
         end_usage(app)
+        set_job_state(job_id, expires=time.time() + 3600, rows=[], prompt_text="")
+        Path(job["prompt_path"]).unlink(missing_ok=True)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.settings = Settings()
+    accounts.initialize()
     app.state.runtime_lock = threading.Lock()
     app.state.metrics_lock = threading.Lock()
     app.state.runtime_ready = False
@@ -499,19 +528,37 @@ async def lifespan(app: FastAPI):
     app.state.runtime_monitor.start()
     if app.state.settings.preload_model:
         ensure_runtime(app)
-    yield
-    app.state.shutdown_requested = True
-    unload_runtime(app)
+    try:
+        yield
+    finally:
+        app.state.shutdown_requested = True
+        unload_runtime(app)
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.middleware("http")(accounts.access_control)
+app.include_router(accounts.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # Never echo credentials or uploaded data in a validation response.
+    return JSONResponse({"detail": "請確認欄位格式與長度。"}, 422)
+
+
+@app.exception_handler(accounts.psycopg.Error)
+async def database_error(request: Request, exc: Exception):
+    return JSONResponse({"detail": "資料庫暫時無法使用。"}, 503)
+
+
+
 router = APIRouter(prefix="/v1")
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
 @app.get("/", include_in_schema=False)
-async def index():
-    return FileResponse(WEB_DIR / "index.html")
+async def index(request: Request):
+    return FileResponse(WEB_DIR / ("index.html" if request.state.user else "login.html"))
 
 
 @router.get("/runtime/status", response_model=RuntimeStatusResponse)
@@ -521,7 +568,6 @@ async def runtime_status_endpoint():
 
 @router.get("/models")
 async def get_models(request: Request):
-    require_api_key(request)
     return {
         "object": "list",
         "data": [
@@ -536,11 +582,10 @@ async def get_models(request: Request):
 
 
 @router.post("/audio/speech")
-async def speach_endpoint(request: Request, payload: SpeechRequest):
-    require_api_key(request)
+def speech_endpoint(request: Request, payload: SpeechRequest):
     begin_usage(request.app)
-    ensure_runtime(request.app)
     try:
+        ensure_runtime(request.app)
         prompt_text_bopomo = to_bopomofo(
             request.app.state.cosyvoice,
             request.app.state.bopomofo_converter,
@@ -565,13 +610,12 @@ async def speach_endpoint(request: Request, payload: SpeechRequest):
 
 
 @router.post("/batch/speech")
-async def batch_speech_endpoint(
+def batch_speech_endpoint(
     request: Request,
-    speaker_prompt_audio: UploadFile = File(...),
-    speaker_prompt_text_transcription: str = Form(...),
-    batch_csv: UploadFile = File(...),
+    speaker_prompt_audio: UploadFile,
+    batch_csv: UploadFile,
+    speaker_prompt_text_transcription: str = Form(..., max_length=1000),
 ):
-    require_api_key(request)
     begin_usage(request.app)
     try:
         ensure_runtime(request.app)
@@ -583,7 +627,7 @@ async def batch_speech_endpoint(
                 detail="speaker_prompt_text_transcription is required.",
             )
 
-        csv_bytes = await batch_csv.read()
+        csv_bytes = batch_csv.file.read()
         rows = parse_batch_rows(csv_bytes)
 
         prompt_speech_16k = read_prompt_audio(speaker_prompt_audio)
@@ -622,13 +666,12 @@ async def batch_speech_endpoint(
 
 
 @router.post("/batch/jobs", response_model=BatchJobResponse)
-async def create_batch_job_endpoint(
+def create_batch_job_endpoint(
     request: Request,
-    speaker_prompt_audio: UploadFile = File(...),
-    speaker_prompt_text_transcription: str = Form(...),
-    batch_csv: UploadFile = File(...),
+    speaker_prompt_audio: UploadFile,
+    batch_csv: UploadFile,
+    speaker_prompt_text_transcription: str = Form(..., max_length=1000),
 ):
-    require_api_key(request)
 
     prompt_text = speaker_prompt_text_transcription.strip()
     if not prompt_text:
@@ -637,40 +680,42 @@ async def create_batch_job_endpoint(
             detail="speaker_prompt_text_transcription is required.",
         )
 
-    csv_bytes = await batch_csv.read()
-    prompt_audio_bytes = await speaker_prompt_audio.read()
-    if not prompt_audio_bytes:
+    if speaker_prompt_audio.size == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="speaker_prompt_audio is required.",
         )
 
-    job_id = create_batch_job(
-        csv_bytes=csv_bytes,
-        speaker_prompt_audio_bytes=prompt_audio_bytes,
-        speaker_prompt_audio_filename=speaker_prompt_audio.filename or "prompt.wav",
-        speaker_prompt_text_transcription=prompt_text,
-    )
-    record_usage(request.app, converted_files=0)
-    worker = threading.Thread(
-        target=run_batch_job,
-        args=(request.app, job_id),
-        daemon=True,
-    )
-    worker.start()
-    return serialize_job(job_id, get_job(job_id))
+    owner = request.state.user["id"]
+    begin_usage(request.app)
+    job_id = None
+    try:
+        job_id = create_batch_job(
+            owner=owner,
+            csv_bytes=batch_csv.file.read(),
+            speaker_prompt_audio_bytes=speaker_prompt_audio.file.read(),
+            speaker_prompt_audio_filename=speaker_prompt_audio.filename or "prompt.wav",
+            speaker_prompt_text_transcription=prompt_text,
+        )
+        record_usage(request.app)
+        threading.Thread(target=run_batch_job, args=(request.app, job_id, owner), daemon=True).start()
+    except Exception:
+        if job_id:
+            set_job_state(job_id, expires=0)
+            expire_jobs()
+        end_usage(request.app)
+        raise
+    return serialize_job(job_id, get_job(job_id, owner))
 
 
 @router.get("/batch/jobs/{job_id}", response_model=BatchJobResponse)
 async def get_batch_job_endpoint(request: Request, job_id: str):
-    require_api_key(request)
-    return serialize_job(job_id, get_job(job_id))
+    return serialize_job(job_id, get_job(job_id, request.state.user["id"]))
 
 
 @router.get("/batch/jobs/{job_id}/download")
 async def download_batch_job_endpoint(request: Request, job_id: str):
-    require_api_key(request)
-    job = get_job(job_id)
+    job = get_job(job_id, request.state.user["id"])
     if job["status"] != "completed":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -682,19 +727,7 @@ async def download_batch_job_endpoint(request: Request, job_id: str):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Batch ZIP file is not available.",
         )
-    try:
-        zip_bytes = zip_path.read_bytes()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to read batch ZIP: {exc}",
-        ) from exc
-
-    return StreamingResponse(
-        BytesIO(zip_bytes),
-        media_type="application/zip",
-        headers={"Content-Disposition": "attachment; filename=breezyvoice-batch.zip"},
-    )
+    return FileResponse(zip_path, media_type="application/zip", filename="breezyvoice-batch.zip")
 
 
 app.include_router(router)
@@ -703,4 +736,4 @@ app.include_router(router)
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("api:app", host="0.0.0.0", port=int(os.getenv("PORT", "8080")))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8080")))

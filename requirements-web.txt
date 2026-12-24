@@ -1,0 +1,6 @@
+fastapi==0.128.0
+pydantic-settings==2.12.0
+python-multipart==0.0.22
+uvicorn==0.40.0
+psycopg[binary]==3.2.12
+argon2-cffi==25.1.0

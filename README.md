@@ -1,5 +1,18 @@
 # BreezyVoice
 
+## NCDRCC 語音合成服務
+
+本分支以 Coolify Docker Compose 部署。請先閱讀 [部署與復原手冊](COOLIFY_DEPLOYMENT.md)，尤其是舊統計檔搬移及首次管理員設定。下方上游展示站是第三方服務，請勿在展示站使用本站帳密或上傳內部素材。
+
+1. 在本站首頁選「申請註冊」，填寫帳號及 12 至 128 字元的密碼。
+2. 管理員登入後，打開「帳號管理」，核對申請者身分後選「核准」。帳號由申請者自行填寫，系統不寄驗證信。可停用或重新核准一般帳號。
+3. 核准後登入，選擇已獲授權的參考音檔、輸入逐字稿，再上傳 UTF-8 CSV。每次只執行一個合成工作。請保持頁面開啟，完成後立即保存 ZIP。
+4. 只有工作建立者可查詢進度及下載。參考音檔在工作結束時清除，ZIP 暫存約一小時，服務重啟即失效。停用帳號會阻止後續存取，已開始的運算仍會完成。
+
+部署前可在開發環境執行 `docker compose config --quiet` 和 `docker compose build`。需提供測試用 `DATABASE_URL`。正式環境由管理者在 Coolify 設定，不要把帳密提交至 Git。
+
+## 上游專案介紹
+
 BreezyVoice is a voice-cloning text-to-speech system specifically adapted for Taiwanese Mandarin, highlighting phonetic control abilities via auxiliary 注音 (bopomofo) inputs. BreezyVoice is partially derived from [CosyVoice](https://github.com/FunAudioLLM/CosyVoice). BreezyVoice is part of the [Breeze2 family](https://huggingface.co/collections/MediaTek-Research/breeze2-family-67863158443a06a72dd29900)
 
 <img src="https://raw.githubusercontent.com/mtkresearch/BreezyVoice/main/images/flowchart.png" alt="flowchart" width="700"/>
@@ -36,28 +49,16 @@ Repo Main Contributors: Chia-Chun Lin, Chan-Jan Hsu
 🔥 BreezyVoice supports automatic 注音 annotation, as well as manual 注音 correction (See Inference).
 
 
-## Install
+## 本機命令列推論
 
-**Clone and install**
+下列 CLI 供本機研究環境使用。伺服器由 Dockerfile 安裝 `requirements-server.txt`，另有精簡的 API 測試依賴 `requirements-web.txt`。原始 CLI 套件組合保留在 `requirements.txt`，需要 Linux x86_64 和 Python 3.10。
 
-- Clone the repo
-``` sh
-git clone https://github.com/mtkresearch/BreezyVoice.git
-# If you failed to clone submodule due to network failures, please run following command until success
+```sh
+git clone https://github.com/Tedliu13/BreezyVoice.git
 cd BreezyVoice
+python -m pip install -r requirements.txt
 ```
 
-- Install Requirements (requires Python3.10)
-```
-pip uninstall onnxruntime # use onnxruntime-gpu instead of onnxruntime
-pip install -r requirements.txt
-```
-(The model is runnable on CPU, please change onnxruntime-gpu to onnxruntime in `requirements.txt` if you do not have GPU in your environment)
-
-You might need to install cudnn depending on cuda version
-```
-sudo apt-get -y install cudnn9-cuda-11
-```
 ## Inference
 
 UTF8 encoding is required:
@@ -154,41 +155,25 @@ python batch_inference.py \
   --output_audio_folder ./results
 ```
 
-### Docker and OpenAI Compatible API
+## 網站與 API
 
-``` bash
-$ docker compose up -d --build
-# after the container is up
-$ pip install openai
-$ python openai_api_inference.py
+網站呼叫 `POST /v1/batch/jobs` 建立工作，輪詢進度後下載含 WAV 和 `manifest.csv` 的 ZIP。CSV 文字欄可命名為 `text`、`content_to_synthesize`、`content` 或 `input`。可選檔名欄為 `filename`、`output_audio_filename`、`output_filename`、`id` 或 `name`。
+
+```csv
+filename,text
+intro,今天天氣真好
 ```
 
-For OpenAI-compatible clients, use the `/v1` prefix in the base URL, for example
-`http://localhost:8080/v1`.
+原本共用的 `API_KEY` 已取消。所有 `/v1` 路由都要求已核准帳號的登入 Cookie。程式串接需先 `POST /auth/login`，傳送含 `username`、`password` 的 JSON，沿用同一個 HTTPS 用戶端及 Cookie，最後 `POST /auth/logout`。每個 POST 都要送出 `X-BV-Request: 1` 及 Content-Length。單筆端點保留 `POST /v1/audio/speech` 的請求格式。可安裝 `httpx`，執行 `python openai_api_inference.py`，依提示登入。若測試其他站台，可指定 `BREEZYVOICE_URL` 為信任的 HTTPS 網址。
 
-### Railway Deployment Notes
+### 開發測試
 
-- Connect this repository as a service directly. Railway will build from the repo's
-  `Dockerfile`.
-- You can import suggested variables from `.env.example` when setting up the
-  Railway service.
-- Set `PORT` only if you want to override Railway's injected port. The container
-  defaults to `8080` locally and respects `PORT` in Railway.
-- Set `API_KEY` if you want to require `Authorization: Bearer <API_KEY>` for `/v1`
-  endpoints.
-- A persistent volume is optional, but recommended at
-  `/root/.cache/huggingface/` to avoid re-downloading model cache across deploys.
+使用獨立虛擬環境，並將 `BV_TEST_DATABASE_URL` 設為可建立 schema 的拋棄式 PostgreSQL 18 測試庫。測試會新增隨機命名的 schema，請勿指向正式資料庫。未提供時只執行不需資料庫的測試。
 
-### Web Batch TTS UI
-
-- Open `/` in the browser to use the built-in batch TTS web page.
-- Upload one prompt audio file, the matching prompt text, and a CSV file of target text.
-- The web page calls `POST /v1/batch/speech` and downloads a ZIP that contains all
-  generated WAV files plus `manifest.csv`.
-- Supported text columns in the uploaded CSV are `text`, `content_to_synthesize`,
-  `content`, or `input`.
-- Optional output filename columns are `filename`, `output_audio_filename`,
-  `output_filename`, `id`, or `name`.
+```sh
+python -m pip install -r requirements-web.txt httpx
+python -m unittest discover -s tests -v
+```
 
 ---
 

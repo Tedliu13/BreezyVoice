@@ -1,0 +1,40 @@
+services:
+  app:
+    build: .
+    init: true
+    restart: unless-stopped
+    expose:
+      - "8080"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set the Coolify PostgreSQL internal URL}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      MODEL_PATH: ${MODEL_PATH:-MediaTek-Research/BreezyVoice}
+      SPEAKER_PROMPT_AUDIO_PATH: ${SPEAKER_PROMPT_AUDIO_PATH:-./data/example.wav}
+      SPEAKER_PROMPT_TEXT_TRANSCRIPTION: ${SPEAKER_PROMPT_TEXT_TRANSCRIPTION:-在密碼學中，加密是將明文資訊改變為難以讀取的密文內容，使之不可讀的方法。只有擁有解密方法的對象，經由解密過程，才能將密文還原為正常可讀的內容。}
+      PRELOAD_MODEL: ${PRELOAD_MODEL:-false}
+      IDLE_UNLOAD_SECONDS: ${IDLE_UNLOAD_SECONDS:-600}
+    volumes:
+      - model-cache:/cache
+      - app-state:/state
+    tmpfs:
+      - /tmp:size=2g,uid=10001,gid=10001,mode=0700
+    cpus: 4.0
+    mem_limit: 12g
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  model-cache:
+  app-state:

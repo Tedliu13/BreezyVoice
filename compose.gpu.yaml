@@ -1,0 +1,13 @@
+# Optional override, only for an approved NVIDIA host.
+services:
+  app:
+    build:
+      args:
+        TORCH_VARIANT: cu124
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

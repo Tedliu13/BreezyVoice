@@ -1,0 +1,65 @@
+# BreezyVoice 部署與復原手冊
+
+## 1. 上線前先盤點資料
+
+這是單一 FastAPI 服務，使用外部 PostgreSQL 18。舊版使用選填的共用 API Key，沒有可直接轉入的使用者清單。舊部署的掛載與資料量需要由管理者現場核對。
+
+- 先查明舊 Railway 或 Compose 服務實際的 `STATS_FILE_PATH`、模型來源、掛載名稱和自訂參考音檔。舊 Compose 使用 `hf-cache`，容器路徑為 `/root/.cache/huggingface/`。即使沒有掛載，也要在關閉舊容器前檢查可寫層。先停止接收新工作，等批次完成並保存需要的下載。
+- **切換前**由管理者匯出舊統計檔 `breezyvoice-stats.json`、自訂音檔、無法重新取得的模型和成果。記錄檔案大小、SHA-256、兩項累計值與來源，將備份加密並複製到異地。主機備份區限 `/data/backups/breezyvoice/`。確認可還原後才可切換。不要刪除或覆蓋舊掛載。
+- 在新服務尚未開放流量時，由管理者把已驗證的統計檔複製至**新** `app-state` 的 `/state/breezyvoice-stats.json`，確認 UID/GID 10001 可讀寫，建議檔案模式 0600。若目的已有統計，先分別備份並核對期間，不可直接覆蓋或相加。重啟服務後登入對照 `usage_count` 與 `converted_files_count`。無歷史統計才從零開始。新掛載不會自動搬移舊內容。
+- 公開模型預設重新下載。若舊服務使用自訂模型或音色，先確認授權、備份與存取方式，再由管理者規劃獨立唯讀資料掛載。目前設定只包含隨專案提供的 `data/example.wav`。
+
+## 2. Coolify 管理者設定
+
+1. 在同一 destination 建立獨立 **PostgreSQL 18** Resource，持久路徑 `/var/lib/postgresql`，僅限內部網路。使用專屬空資料庫和專屬帳號，給予該 schema 建表、索引及日常資料讀寫權，不需要超級使用者權限或 extensions。不要讓新映像直接掛載舊版資料庫。
+2. 從 GitHub 的 `Tedliu13/BreezyVoice` 選已審核的分支與提交，建立 Application，Build Pack 選 **Docker Compose**，根目錄 `/`，Compose 檔 `/docker-compose.yaml`。不要另建資料庫容器、host port、反向代理或在 Persistent Storage 介面覆蓋本檔掛載。
+3. 在 Advanced 的 Docker Compose 網路設定勾選 **Connect to predefined network**，確認可解析 PostgreSQL Internal URL 的主機名稱。預覽環境須另用測試資料庫及帳密。參考 [Coolify Compose 文件](https://coolify.io/docs/applications/builds/docker-compose)。
+4. 在 Coolify 以執行期變數填入下表。敏感值不可當成 build argument，勿提交 `.env`。使用完整 Internal URL，密碼若含 URI 保留字須正確編碼。若值含 Compose 插值字元，請確認以原值注入。
+5. 由獲授權管理者在 Coolify 介面部署，或由核准的 GitHub push/webhook 觸發。先在受限測試網域驗證。正式服務選 `app`，網域欄指定 `https://breezyvoice.apps.ncdrcc.com:8080`，其中 8080 是容器目的埠。使用者開啟 **https://breezyvoice.apps.ncdrcc.com**，由 Traefik 提供 HTTPS。
+6. 首次登入確認可管理帳號後，從 Coolify 移除初始管理員兩個變數，再重新部署並確認舊密碼仍可登入。帳號存在時不會被啟動程式改密碼。管理員需自行安全保存密碼，沒有寄信、重設密碼或自動核准功能。
+
+| 變數 | 用途與預設 |
+|---|---|
+| `DATABASE_URL` | 必填，秘密值，PostgreSQL Internal URL。不可填外網位址或 localhost |
+| `ADMIN_USERNAME` | 初次建帳必填。3 到 64 個英數字或 `._@-`，英數字開頭，統一小寫 |
+| `ADMIN_PASSWORD` | 初次建帳必填，秘密值。12 到 128 字元，建議密碼管理器產生獨立長密碼 |
+| `MODEL_PATH` | 選填，預設 MediaTek-Research/BreezyVoice。只允許管理者指定可信任模型，載入 YAML 和權重會執行模型程式 |
+| `SPEAKER_PROMPT_AUDIO_PATH`、`SPEAKER_PROMPT_TEXT_TRANSCRIPTION` | 選填，單筆 API 預設示例音檔及逐字稿，兩者須相符。詳見 .env.example |
+| `PRELOAD_MODEL` | 選填，預設 false，首次請求才下載模型。預載時須依下載時間調整健康檢查寬限期 |
+| `IDLE_UNLOAD_SECONDS` | 選填，預設 600 秒，0 表示保持載入 |
+
+映像內固定 `HF_HOME=/cache/huggingface`、`G2PW_DIR=/cache/G2PWModel`、`STATS_FILE_PATH=/state/breezyvoice-stats.json`。維持 Compose 內部 8080。舊共用金鑰不再授權任何請求。
+
+## 3. 建置、遷移及資源
+
+| 項目 | 設定 |
+|---|---|
+| 開發環境驗證與建置 | `docker compose config --quiet`、`docker compose build`，先設測試用 DATABASE_URL |
+| 啟動 | Dockerfile CMD 為 `python api.py`，監聽 `0.0.0.0:8080`。單一 replica、單一 Uvicorn worker |
+| Migration | 容器中執行 `python -m accounts migrate`，可重複執行。啟動也會以交易及鎖建立缺少的 bv_users、bv_sessions 和索引，不刪表。無管理員且缺初始設定時啟動會失敗 |
+| Health check | 容器內 GET `http://127.0.0.1:8080/healthz`，只檢查網站與資料庫讀取。每 30 秒、逾時 5 秒、重試 3 次、啟動寬限 120 秒。合成需另外實測 |
+| 資源 | Linux amd64，UID/GID 10001。上限 4 CPU、12 GiB RAM，包含暫存記憶體。預估映像與快取先保留 20 GiB，資料庫先留 1 GiB 並監控，實際用量依模型、帳號與備份成長 |
+| 工作與日誌 | 同時只接受 1 個合成工作，忙碌時回 429。每批最多 100 筆、每筆 500 字，逐字稿上限 1000 字，批次請求含檔案共 32 MiB。json-file 每檔 10 MiB，保留 3 檔。restart 為 unless-stopped |
+
+預設採 CPU，適用未分配 GPU 的共用主機，處理速度須實測。僅在管理者已核准 NVIDIA 裝置與相容驅動時，才使用 **兩檔合併**的 GPU 設定。開發環境可用 `docker compose -f docker-compose.yaml -f compose.gpu.yaml config` 核對，合併後建置 cu124 版本並要求一張 GPU。若 Coolify 只讀單一檔案，須在另行審核的部署分支將 override 合入主檔。不要單獨指定 override 或手動在正式 VM 啟動 Compose。
+
+建置需要 Ubuntu、PyPI、PyTorch 與 ModelScope 套件來源。首次合成需要 Hugging Face 模型、g2pW 及其 tokenizer。保留 Python 3.10 是為了相容 ttsfrd 的 cp310 Linux wheel，使用 Ubuntu 22.04 發行版套件。升級前須驗證語音前處理和模型載入。預設模型固定於 [e33b502](https://huggingface.co/MediaTek-Research/BreezyVoice/commit/e33b502e0ac21c16b0ee0d00df66ac3fa737393d)。上游程式比對基準為 [d592c9d](https://github.com/mtkresearch/BreezyVoice/commit/d592c9d3e8927a0f53f68616387060dcd32a05ea)。
+
+## 4. 掛載與資料保存
+
+| type | source | destination | read-only | 用途 |
+|---|---|---|---|---|
+| volume | model-cache | /cache | 否 | Hugging Face、g2pW 等可再下載內容，須確認來源可用後才可重建 |
+| volume | app-state | /state | 否 | 累計人次和檔案數 JSON，需備份 |
+| tmpfs | 記憶體，上限 2 GiB | /tmp | 否 | 參考音檔、請求及批次 ZIP，僅 UID 10001 可用，容器停止即失效 |
+| Coolify 獨立 PostgreSQL volume | 由管理者確認實際名稱 | /var/lib/postgresql | 否 | 帳號、密碼雜湊、審核及登入狀態，應用不直接掛載 |
+
+無 bind mount，無共用資料集、公開資料庫埠、特權、host network 或 Docker socket。Docker named volume 的實際名稱可能含資源前綴。模型和統計目錄由映像預建，首次部署請驗證容器使用者可寫。批次狀態留在單一行程，完成或失敗後約一小時清理，暫存容量不足須縮小批次。使用者自行保存需要的成果，不把聲音、逐字稿或 ZIP 納入排程備份。
+
+## 5. 備份、復原與驗收
+
+1. PostgreSQL 設 Coolify Scheduled Backup 或用 PostgreSQL 18 工具執行 `pg_dump -Fc`。建議每日一次，保留 14 份日備份和 8 份週備份，加密送至異地 S3。可用 `--exclude-table-data=public.bv_sessions` 避免復原舊登入。資料卷本身不能取代備份。
+2. 每日及升級前備份 `app-state` 的統計檔，記錄校驗碼與數值，採相同異地保存週期。自訂不可重建音色或模型需另做加密備份。不要只備份在同一顆 SSD。
+3. 先在隔離環境建**全新空白** PostgreSQL 18，使用專屬帳號及 `pg_restore --exit-on-error --no-owner --no-acl -d "$RESTORE_DATABASE_URL" backup.dump` 復原。若備份含登入資料，切換前在隔離還原庫將 `bv_sessions.expires_at` 設為過去時間，避免舊 Cookie 恢復效力。比對帳號數、管理者與審核狀態。禁止以正式庫作為演練目標。
+4. 還原統計到新的 app-state，確認權限及雜湊，設定新 Internal URL，重跑 migration，驗證健康檢查、登入、核准、批次內容及統計後才切換。回滾時保留新舊資料與備份，切回相容的映像及對應資料庫和卷，不對正式資料做破壞性降版。
+5. 上線前以兩個一般帳號及管理者測試註冊、待審拒絕、核准、停用、登出和下載隔離。用已授權的短音檔與兩列 CSV 驗證首次下載、實際發音、WAV 數量、manifest、重啟後帳號和統計。確認反向代理保留 Cookie、請求標頭與長度，並確認檔案上限和逾時。健康檢查成功無法證明模型可用。

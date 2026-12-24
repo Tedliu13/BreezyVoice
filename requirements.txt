@@ -18,16 +18,13 @@ omegaconf==2.3.0
 onnxruntime==1.16.0; sys_platform == 'linux'
 openai-whisper==20231117
 protobuf==4.25
-pydantic==2.7.0
-pydantic-settings==2.7.0
 rich==13.7.1
 soundfile==0.12.1
 tensorboard==2.14.0
 torch==2.3.1
 torchaudio==2.3.1
 wget==3.2
-fastapi==0.111.0
-fastapi-cli==0.0.4
+-r requirements-web.txt
 WeTextProcessing==1.0.3
 opencc-python-reimplemented
 g2pw

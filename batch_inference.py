@@ -55,7 +55,7 @@ def main():
     parser.add_argument("--csv_file", required=True, help="Path to the CSV file containing input data.")
     parser.add_argument("--speaker_prompt_audio_folder", required=True, help="Path to the folder containing speaker prompt audio files.")
     parser.add_argument("--output_audio_folder", required=True, help="Path to the folder where results will be stored.")
-    parser.add_argument("--model_path", type=str, required=False, default = "MediaTek-Research/BreezyVoice-300M",help="Specifies the model used for speech synthesis.")
+    parser.add_argument("--model_path", type=str, required=False, default = "MediaTek-Research/BreezyVoice",help="Specifies the model used for speech synthesis.")
 
     args = parser.parse_args()
 

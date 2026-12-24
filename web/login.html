@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>登入｜BreezyVoice</title>
+  <style>
+    * { box-sizing:border-box }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; padding:18px;
+      color:#232e28; font:16px/1.6 "Microsoft JhengHei",sans-serif;
+      background:linear-gradient(135deg,#f9f3e9,#f2e2c6 55%,#d2dece) }
+    main { width:min(420px,100%); padding:clamp(24px,6vw,40px); border-radius:24px;
+      border:1px solid #dccbae; background:#fffdf8; box-shadow:0 22px 56px #523a181c }
+    header { color:#994629; font:bold 24px Georgia,serif; display:flex; align-items:center; gap:10px }
+    h1 { margin:24px 0 4px; font-size:26px }
+    p { margin:0 0 18px; color:#59665f; font-size:14px }
+    label { display:block; font-weight:bold }
+    input,button { width:100%; font:inherit; border-radius:12px; padding:11px 14px }
+    input { margin:6px 0 16px; border:1px solid #b8aa92; background:white }
+    button { font-weight:bold; cursor:pointer; background:#9c4728; border:0; color:white }
+    button:hover { filter:brightness(.9) }
+    button:disabled { opacity:.6 }
+    #switch { background:none; color:#834126; margin-top:6px }
+    #message { color:#a12923; margin:0 0 10px }
+    #message:empty { display:none }
+    #message.success { color:#176747 }
+  </style>
+</head>
+<body>
+<main>
+  <header><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 13v6m6-11v16m6-21v26m6-20v14m6-10v6" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>BreezyVoice</header>
+  <h1 id="heading">登入語音合成服務</h1>
+  <p>新帳號需經管理員核准後才能登入。</p>
+  <form method="post">
+    <label for="username">帳號</label>
+    <input id="username" autocomplete="username" required minlength="3" maxlength="64" autocapitalize="none" spellcheck="false">
+    <label for="password">密碼</label>
+    <input id="password" type="password" autocomplete="current-password" required minlength="12" maxlength="128">
+    <p id="hint" hidden>帳號限 3 至 64 個英數字或 . _ @ -，以英數字開頭。密碼需 12 至 128 個字元。</p>
+    <p role="status" id="message"></p>
+    <button id="submit">登入</button>
+    <button id="switch" type="button">還沒有帳號？申請註冊</button>
+  </form>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const password = byId("password"), username = byId("username"), message = byId("message");
+  let registering = false;
+  function changeMode() {
+    registering = !registering;
+    byId("heading").textContent = registering ? "申請帳號" : "登入語音合成服務";
+    byId("hint").hidden = !registering;
+    byId("submit").textContent = registering ? "送出申請" : "登入";
+    byId("switch").textContent = registering ? "已有帳號？返回登入" : "還沒有帳號？申請註冊";
+    password.autocomplete = registering ? "new-password" : "current-password";
+    password.value = message.textContent = message.className = "";
+  }
+  byId("switch").onclick = changeMode;
+  document.querySelector("form").onsubmit = async event => {
+    event.preventDefault();
+    byId("submit").disabled = byId("switch").disabled = true;
+    message.className = message.textContent = "";
+    try {
+      const response = await fetch(registering ? "/auth/register" : "/auth/login", {
+        method:"POST", headers:{"Content-Type":"application/json", "X-BV-Request":"1"},
+        body:JSON.stringify({username:username.value.trim(), password:password.value})
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        message.textContent = result.detail;
+      } else if (registering) {
+        changeMode();
+        message.className = "success";
+        message.textContent = "已送出申請。請等管理員核准後再登入。";
+      } else {
+        location.replace("/");
+      }
+    } catch {
+      message.textContent = "連線失敗，請稍後再試。";
+    } finally {
+      byId("submit").disabled = byId("switch").disabled = false;
+    }
+  };
+</script>
+</body>
+</html>

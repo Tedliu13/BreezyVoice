@@ -13,6 +13,8 @@
 
 部署前可在開發環境執行 `docker compose config --quiet` 和 `docker compose build`。需提供測試用 `DATABASE_URL`。正式環境由管理者在 Coolify 設定，不要把帳密提交至 Git。
 
+自行上傳參考音檔時，建議使用 5～10 秒的清晰單人錄音。[上游 CosyVoice 的語音處理程式](https://github.com/FunAudioLLM/CosyVoice/blob/main/cosyvoice/cli/frontend.py#L91) 標示支援最長 30 秒。本站不會依秒數攔截或自動裁切，超過 30 秒可能合成失敗。若自行剪輯，請同步修改逐字稿。
+
 ### 內建臺灣華語
 
 六組為 [數位產業署 Taiwan-Tongues 示範語料](https://huggingface.co/datasets/adi-gov-tw/Taiwan-Tongues-ASR-CE-dataset-zhtw-sample) 中的 Common Voice 22.0 原始錄音片段，文字及錄音均標示 CC0 1.0。試聽播放參考音檔，合成結果會因輸入和模型而不同。不得嘗試辨識錄音者，請標示 AI 合成，勿冒名或暗示本人背書。詳見[來源、處理與使用說明](web/voices/SOURCES.md)。

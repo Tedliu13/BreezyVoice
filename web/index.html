@@ -365,7 +365,8 @@
 
         <div class="field" id="upload-field">
           <label for="prompt-audio">參考音檔</label>
-          <input id="prompt-audio" name="speaker_prompt_audio" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg" required>
+          <input id="prompt-audio" name="speaker_prompt_audio" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg" aria-describedby="prompt-audio-hint" required>
+          <div id="prompt-audio-hint" class="hint">建議使用 5～10 秒的清晰單人錄音。超過 30 秒可能合成失敗。</div>
         </div>
 
         <div class="field">

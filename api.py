@@ -12,10 +12,11 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import deque
 from contextlib import asynccontextmanager
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import (
     APIRouter,
@@ -28,10 +29,13 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import accounts
 
@@ -41,12 +45,26 @@ if TYPE_CHECKING:
     from single_inference import CustomCosyVoice
 
 
-def load_wav(*args):
+MAX_PROMPT_SECONDS = 30
+MAX_BATCH_ROWS = 100
+MAX_TEXT_LENGTH = 500
+PROMPT_ADVICE = "建議使用 5～10 秒的清晰單人錄音。"
+
+
+def load_wav(path: str, rate: int):
+    from cosyvoice.utils.file_utils import AudioTooLong
     from cosyvoice.utils.file_utils import load_wav as load
-    return load(*args)
+
+    try:
+        return load(path, rate, max_seconds=MAX_PROMPT_SECONDS)
+    except AudioTooLong:
+        raise HTTPException(400, f"參考音檔超過 {MAX_PROMPT_SECONDS} 秒，請縮短後重新上傳。{PROMPT_ADVICE}") from None
+    except (RuntimeError, ValueError, OSError, AssertionError):
+        raise HTTPException(400, f"無法讀取參考音檔，請確認檔案完整，取樣率至少為 16 kHz。{PROMPT_ADVICE}") from None
 
 
 class Settings(BaseSettings):
+    batch_queue_limit: int = Field(default=10, ge=1, le=50)
     enable_builtin_voices: bool = True
     model_path: str = Field(
         default="MediaTek-Research/BreezyVoice",
@@ -77,7 +95,7 @@ class Settings(BaseSettings):
 class SpeechRequest(BaseModel):
     model: str = ""
     voice_id: str = Field(default="", max_length=32)
-    input: str = Field(min_length=1, max_length=500,
+    input: str = Field(min_length=1, max_length=MAX_TEXT_LENGTH,
         description="The content that will be synthesized into speech. You can include phonetic symbols if needed, though they should be used sparingly.",
         examples=["今天天氣真好"],
     )
@@ -90,6 +108,8 @@ class BatchJobResponse(BaseModel):
     status: str
     completed: int
     total: int
+    queue_position: int = 0
+    csv_name: str = ""
     current: int = 0
     current_filename: str | None = None
     download_url: str | None = None
@@ -99,6 +119,8 @@ class BatchJobResponse(BaseModel):
 class RuntimeStatusResponse(BaseModel):
     model_status: str
     active_users: int
+    waiting: int
+    my_jobs: list[BatchJobResponse]
     usage_count: int
     converted_files_count: int
 
@@ -122,14 +144,14 @@ def sanitize_filename(filename: str) -> str:
 def read_prompt_audio(upload: UploadFile | Path) -> object:
     if isinstance(upload, Path):
         return load_wav(str(upload), 16000)
-    suffix = Path(upload.filename or "prompt.wav").suffix or ".wav"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-        temp_file.write(upload.file.read())
-        temp_path = temp_file.name
     try:
-        return load_wav(temp_path, 16000)
-    finally:
-        os.unlink(temp_path)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prompt"
+            with path.open("wb") as temp_file:
+                shutil.copyfileobj(upload.file, temp_file)
+            return load_wav(str(path), 16000)
+    except OSError:
+        raise HTTPException(507, "無法暫存參考音檔，請稍後再試。") from None
 
 
 def synthesize_wav_bytes(
@@ -171,14 +193,20 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
     except UnicodeDecodeError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV must be UTF-8 encoded.",
+            detail="請將 CSV 另存為 UTF-8 格式。",
         ) from exc
 
-    reader = csv.DictReader(StringIO(decoded, newline=""))
+    try:
+        return _parse_batch_records(csv.DictReader(StringIO(decoded, newline=""), strict=True))
+    except csv.Error:
+        raise HTTPException(400, f"無法解析 CSV，請檢查引號與欄位長度。每段最多 {MAX_TEXT_LENGTH} 字。") from None
+
+
+def _parse_batch_records(reader: csv.DictReader) -> list[dict[str, str]]:
     if not reader.fieldnames:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV must include a header row.",
+            detail="CSV 缺少標題列。",
         )
 
     field_lookup = {field.strip().lower(): field for field in reader.fieldnames if field}
@@ -190,7 +218,7 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
     if text_field is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV must include one of these columns: text, content_to_synthesize, content, input.",
+            detail="找不到合成文字欄位，請使用 CSV 範例中的 text 欄。",
         )
 
     filename_field = None
@@ -204,18 +232,22 @@ def parse_batch_rows(csv_bytes: bytes) -> list[dict[str, str]]:
         text = (row.get(text_field) or "").strip()
         if not text:
             continue
+        if len(rows) >= MAX_BATCH_ROWS:
+            raise HTTPException(400, f"批次超過 {MAX_BATCH_ROWS} 筆，請分成多個 CSV 再送出。")
+        if len(text) > MAX_TEXT_LENGTH:
+            raise HTTPException(
+                400, f"CSV 第 {index} 筆資料有 {len(text)} 字，每段最多 {MAX_TEXT_LENGTH} 字。請縮短或分段後再送出。"
+            )
         if filename_field:
             filename = sanitize_filename(row.get(filename_field) or f"row-{index:03d}")
         else:
             filename = f"row-{index:03d}"
-        if len(rows) >= 100 or len(text) > 500:
-            raise HTTPException(400, "每批最多 100 筆，每筆最多 500 字。")
         rows.append({"filename": filename, "text": text})
 
     if not rows:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV does not contain any non-empty text rows.",
+            detail="CSV 沒有可合成的文字。",
         )
     return rows
 
@@ -292,9 +324,6 @@ def ensure_runtime(app: FastAPI) -> None:
                 model_path = snapshot_download(model_path, revision="e33b502e0ac21c16b0ee0d00df66ac3fa737393d")
             cosyvoice = CustomCosyVoice(model_path)
             converter = create_bopomofo_converter()
-            app.state.prompt_speech_16k = load_wav(
-                app.state.settings.speaker_prompt_audio_path, 16000
-            )
             app.state.cosyvoice = cosyvoice
             app.state.bopomofo_converter = converter
             app.state.runtime_ready = True
@@ -324,33 +353,64 @@ def unload_runtime(app: FastAPI) -> None:
             return
         del app.state.cosyvoice
         del app.state.bopomofo_converter
-        del app.state.prompt_speech_16k
         app.state.runtime_ready = False
         app.state.runtime_last_used = 0.0
         app.state.runtime_loading = False
         set_runtime_status(app, "已閒置卸載")
 
 
-def begin_usage(app: FastAPI) -> None:
+def begin_usage(app: FastAPI, sync_job: dict | None = None) -> None:
     with app.state.metrics_lock:
         if app.state.active_users:
             raise HTTPException(429, "目前有合成工作進行中，請稍後再試。")
-        app.state.active_users += 1
+        app.state.sync_job = sync_job
+        app.state.active_users = 1
     app.state.runtime_last_used = time.time()
     if getattr(app.state, "runtime_ready", False):
         set_runtime_status(app, "使用中")
 
 
+def dispatch_next(app: FastAPI) -> None:
+    # Called with the scheduler lock held. Reserve the slot before waking the
+    # worker so a synchronous request can never jump ahead of queued batches.
+    state = app.state
+    if state.active_users or not state.pending or state.shutdown_requested:
+        return
+    state.active_users = 1
+    if state.runtime_ready:
+        set_runtime_status(app, "使用中")
+    state.ready_job = state.pending.popleft()
+    JOB_STORE[state.ready_job[0]]["status"] = "processing"
+    state.work_ready.notify()
+
+
 def end_usage(app: FastAPI) -> None:
     with app.state.metrics_lock:
-        app.state.active_users = max(0, app.state.active_users - 1)
-        active_users = app.state.active_users
-    app.state.runtime_last_used = time.time()
-    if getattr(app.state, "runtime_ready", False):
-        if active_users > 0:
-            set_runtime_status(app, "使用中")
-        else:
-            set_runtime_status(app, "已載入")
+        app.state.sync_job = None
+        app.state.active_users = 0
+        app.state.runtime_last_used = time.time()
+        dispatch_next(app)
+        if app.state.runtime_ready:
+            set_runtime_status(app, "使用中" if app.state.active_users else "已載入")
+
+
+def batch_worker(app: FastAPI) -> None:
+    state = app.state
+    while True:
+        with state.work_ready:
+            state.work_ready.wait_for(lambda: state.ready_job is not None or state.shutdown_requested)
+            if state.shutdown_requested:
+                return
+            item, state.ready_job = state.ready_job, None
+        try:
+            run_batch_job(app, *item)
+        except Exception as exc:  # noqa: BLE001 - keep the queue running after cleanup errors
+            # Even a cleanup failure must not strand the next user.
+            logging.getLogger(__name__).error("Worker error (%s)", type(exc).__name__)
+            accounts.record_error(item[1], "背景工作", type(exc).__name__, job_id=item[0])
+        finally:
+            del item
+            end_usage(app)
 
 
 def record_usage(app: FastAPI, converted_files: int = 0) -> None:
@@ -366,14 +426,20 @@ def record_converted_files(app: FastAPI, converted_files: int) -> None:
         save_persistent_stats(app)
 
 
-def get_runtime_status_payload(app: FastAPI) -> RuntimeStatusResponse:
+def get_runtime_status_payload(app: FastAPI, owner: int) -> RuntimeStatusResponse:
     with app.state.metrics_lock:
         active_users = app.state.active_users
+        waiting = len(app.state.pending)
+        my_jobs = [
+            serialize_job(key, job) for key, job in JOB_STORE.items() if job["owner"] == owner
+        ]
         usage_count = app.state.usage_count
         converted_files_count = app.state.converted_files_count
     return RuntimeStatusResponse(
         model_status=app.state.runtime_status,
         active_users=active_users,
+        waiting=waiting,
+        my_jobs=my_jobs,
         usage_count=usage_count,
         converted_files_count=converted_files_count,
     )
@@ -394,9 +460,9 @@ def runtime_idle_monitor(app: FastAPI) -> None:
 
 
 JOB_STORE: dict[str, dict[str, Any]] = {}
-JOB_STORE_LOCK = threading.Lock()
-JOB_ROOT = Path(tempfile.gettempdir()) / "breezyvoice-batch-jobs"
-JOB_ROOT.mkdir(parents=True, exist_ok=True)
+# One process serves the model. The same lock protects the queue, progress
+# snapshots and the shared synthesis slot used by the synchronous endpoints.
+JOB_STORE_LOCK = threading.RLock()
 
 
 def forget_failed_jobs():
@@ -442,12 +508,20 @@ def publish_result(app: FastAPI, job_id: str, job: dict[str, Any], partial: Path
         JOB_STORE.pop(job_id, None)
 
 
+def queue_position(job_id: str) -> int:
+    with JOB_STORE_LOCK:
+        queued = (key for key, job in JOB_STORE.items() if job["status"] == "queued")
+        return next((i for i, key in enumerate(queued, 1) if key == job_id), 0)
+
+
 def serialize_job(job_id: str, job: dict[str, Any]) -> BatchJobResponse:
     download_url = None
     if job["status"] == "completed":
         download_url = f"/v1/batch/jobs/{job_id}/download"
     return BatchJobResponse(
         job_id=job_id,
+        queue_position=queue_position(job_id),
+        csv_name=job.get("csv_name", ""),
         status=job["status"],
         completed=job["completed"],
         total=job["total"],
@@ -465,57 +539,44 @@ def set_job_state(job_id: str, **updates: Any) -> dict[str, Any]:
         return dict(job)
 
 
-def create_batch_job(
-    owner: int,
-    csv_bytes: bytes,
-    csv_name: str,
-    speaker_prompt_audio_bytes: bytes,
-    speaker_prompt_audio_filename: str,
-    speaker_prompt_text_transcription: str,
-) -> str:
-    rows = parse_batch_rows(csv_bytes)
+def create_batch_job(owner: int, username: str, rows: list[dict[str, str]], csv_name: str) -> str:
     job_id = uuid.uuid4().hex
-    job_dir = JOB_ROOT / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    prompt_suffix = Path(speaker_prompt_audio_filename or "prompt.wav").suffix or ".wav"
-    prompt_path = job_dir / f"prompt{prompt_suffix}"
-    try:
-        prompt_path.write_bytes(speaker_prompt_audio_bytes)
-    except OSError:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(507, "暫存空間不足，請稍後再試。") from None
-
     with JOB_STORE_LOCK:
         JOB_STORE[job_id] = {
             "owner": owner,
+            "username": username,
             "status": "queued",
             "completed": 0,
             "total": len(rows),
             "current": 0,
             "current_filename": None,
             "rows": rows,
-            "prompt_path": str(prompt_path),
-            "prompt_text": speaker_prompt_text_transcription,
-            "csv_name": Path(csv_name.replace("\\", "/")).name[:200] or "batch.csv",
+            "csv_name": csv_name,
             "error": None,
         }
     return job_id
 
 
-def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
+def run_batch_job(
+    app: FastAPI, job_id: str, owner: int, prompt_speech_16k: object, prompt_text: str
+) -> None:
     job = get_job(job_id, owner)
     partial = result_path(app, job_id).with_suffix(".partial")
-    set_job_state(job_id, status="processing")
+    stage = "確認帳號"
     try:
+        with accounts.connect() as db:
+            if not db.execute("SELECT 1 FROM bv_users WHERE id=%s AND status='approved'", (owner,)).fetchone():
+                raise PermissionError
+        stage = "載入模型"
         ensure_runtime(app)
-        prompt_speech_16k = load_wav(job["prompt_path"], 16000)
+        stage = "處理逐字稿"
         prompt_text_bopomo = to_bopomofo(
             app.state.cosyvoice,
             app.state.bopomofo_converter,
-            job["prompt_text"],
+            prompt_text,
         )
 
+        stage = "建立 ZIP"
         with zipfile.ZipFile(partial, "x", compression=zipfile.ZIP_DEFLATED) as zip_file:
             for index, row in enumerate(job["rows"], start=1):
                 set_job_state(
@@ -523,6 +584,7 @@ def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
                     current=index,
                     current_filename=f"{row['filename']}.wav",
                 )
+                stage = "合成音檔"
                 wav_bytes = synthesize_wav_bytes(
                     app.state.cosyvoice,
                     prompt_speech_16k,
@@ -530,20 +592,25 @@ def run_batch_job(app: FastAPI, job_id: str, owner: int) -> None:
                     row["text"],
                     app.state.bopomofo_converter,
                 )
+                stage = "寫入音檔"
                 zip_file.writestr(f"{row['filename']}.wav", wav_bytes)
                 set_job_state(job_id, completed=index)
                 touch_runtime(app)
                 record_converted_files(app, 1)
+            stage = "建立清單"
             write_manifest(zip_file, job["rows"])
 
+        stage = "儲存結果"
         publish_result(app, job_id, job, partial)
     except Exception as exc:  # noqa: BLE001 - terminate the job without logging private input
         logging.getLogger(__name__).error("Batch synthesis failed (%s)", type(exc).__name__)
-        set_job_state(job_id, status="failed", failed_at=time.time(), rows=[], prompt_text="",
-                      error="合成或儲存失敗，請檢查輸入或聯絡管理員。")
+        message = f"{stage}失敗，請檢查輸入或聯絡管理員。"
+        failed = set_job_state(job_id, status="failed", failed_at=time.time(), rows=[], error=message)
+        accounts.record_error(
+            owner, stage, f"{stage}失敗（{type(exc).__name__}），已完成 {failed['completed']}/{failed['total']} 筆。",
+            job_id=job_id, csv_name=job["csv_name"], current_filename=failed.get("current_filename"),
+        )
     finally:
-        shutil.rmtree(JOB_ROOT / job_id, ignore_errors=True)
-        end_usage(app)
         partial.unlink(missing_ok=True)
 
 
@@ -552,7 +619,12 @@ async def lifespan(app: FastAPI):
     app.state.settings = Settings()
     accounts.initialize()
     app.state.runtime_lock = threading.Lock()
-    app.state.metrics_lock = threading.Lock()
+    app.state.metrics_lock = JOB_STORE_LOCK
+    app.state.work_ready = threading.Condition(JOB_STORE_LOCK)
+    app.state.pending = deque()
+    app.state.ready_job = None
+    app.state.sync_job = None
+    app.state.submission_lock = threading.Lock()
     app.state.runtime_ready = False
     app.state.runtime_loading = False
     app.state.runtime_last_used = 0.0
@@ -567,13 +639,24 @@ async def lifespan(app: FastAPI):
         args=(app,),
         daemon=True,
     )
-    app.state.runtime_monitor.start()
     if app.state.settings.preload_model:
         ensure_runtime(app)
+    app.state.runtime_monitor.start()
+    worker = threading.Thread(target=batch_worker, args=(app,), name="bv-batch", daemon=True)
+    worker.start()
     try:
         yield
     finally:
-        app.state.shutdown_requested = True
+        with app.state.work_ready:
+            app.state.shutdown_requested = True
+            app.state.work_ready.notify_all()
+            for key, *_ in app.state.pending:
+                JOB_STORE.pop(key, None)
+            app.state.pending.clear()
+            if app.state.ready_job:
+                JOB_STORE.pop(app.state.ready_job[0], None)
+                app.state.ready_job = None
+        await run_in_threadpool(worker.join, 5)
         unload_runtime(app)
 
 
@@ -582,14 +665,38 @@ app.middleware("http")(accounts.access_control)
 app.include_router(accounts.router)
 
 
+async def log_request_error(request: Request, detail: str):
+    user = getattr(request.state, "user", None)
+    if user and request.url.path.startswith("/v1/"):
+        await run_in_threadpool(
+            accounts.record_error, user["id"], "服務請求", detail,
+            csv_name=getattr(request.state, "csv_name", None),
+            current_filename=getattr(request.state, "current_filename", None),
+        )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    if isinstance(exc, HTTPException) and isinstance(exc.detail, str):
+        await log_request_error(request, f"HTTP {exc.status_code} · {exc.detail}")
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    await log_request_error(request, f"處理失敗（{type(exc).__name__}）")
+    return JSONResponse({"detail": "伺服器處理失敗，請聯絡管理員。"}, 500)
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    # Never echo credentials or uploaded data in a validation response.
+    await log_request_error(request, "HTTP 422 · 欄位格式或長度錯誤。")
     return JSONResponse({"detail": "請確認欄位格式與長度。"}, 422)
 
 
 @app.exception_handler(accounts.psycopg.Error)
 async def database_error(request: Request, exc: Exception):
+    await log_request_error(request, f"資料庫錯誤（{type(exc).__name__}）")
     return JSONResponse({"detail": "資料庫暫時無法使用。"}, 503)
 
 
@@ -622,6 +729,10 @@ def preview_voice(request: Request, voice_id: str):
     return FileResponse(path, media_type="audio/wav")
 
 
+def batch_filename(upload: UploadFile) -> str:
+    return Path((upload.filename or "batch.csv").replace("\\", "/")).name[:200] or "batch.csv"
+
+
 def batch_prompt(
     request: Request,
     voice_id: str = Form("", max_length=32),
@@ -649,8 +760,53 @@ def download_csv_sample():
 
 
 @router.get("/runtime/status", response_model=RuntimeStatusResponse)
-async def runtime_status_endpoint():
-    return get_runtime_status_payload(app)
+async def runtime_status_endpoint(request: Request):
+    return get_runtime_status_payload(request.app, request.state.user["id"])
+
+
+class FileIssue(BaseModel):
+    code: Literal["duration", "rows", "length"]
+
+
+@router.post("/batch/file-issue")
+def file_issue(request: Request, issue: FileIssue):
+    # Clients can only report a known check, never arbitrary log text or filenames.
+    messages = {
+        "duration": "參考音檔超過 30 秒。",
+        "rows": "批次超過 100 筆。",
+        "length": "單段超過 500 字。",
+    }
+    accounts.record_error(request.state.user["id"], "網頁選檔", messages[issue.code])
+    return {"ok": True}
+
+
+@app.get("/admin/monitor")
+def monitor(request: Request):
+    if not request.state.user["is_admin"]:
+        raise HTTPException(403)
+    data = accounts.monitor_data()
+    state = request.app.state
+    with JOB_STORE_LOCK:
+        # Never serialize the internal job record (it includes the input rows).
+        jobs = [dict(state.sync_job)] if state.sync_job else []
+        for key, job in JOB_STORE.items():
+            if job["status"] in {"processing", "queued"}:
+                jobs.append({
+                    "username": job["username"], "csv_name": job["csv_name"],
+                    "status": job["status"], "queue_position": queue_position(key),
+                    "current_filename": job["current_filename"],
+                    "completed": job["completed"], "total": job["total"],
+                })
+        return {**data, "jobs": jobs, "limit": state.settings.batch_queue_limit}
+
+
+def begin_sync(request: Request, name: str, total: int):
+    job = {
+        "username": request.state.user["username"], "csv_name": name,
+        "status": "processing", "current_filename": None, "completed": 0, "total": total,
+    }
+    begin_usage(request.app, job)
+    return job
 
 
 @router.get("/models")
@@ -670,18 +826,24 @@ async def get_models(request: Request):
 
 @router.post("/audio/speech")
 def speech_endpoint(request: Request, payload: SpeechRequest):
-    preset = builtin_prompt(request, payload.voice_id) if payload.voice_id else None
-    begin_usage(request.app)
+    settings = request.app.state.settings
+    if payload.voice_id:
+        audio, prompt_text = builtin_prompt(request, payload.voice_id)
+    else:
+        audio = Path(settings.speaker_prompt_audio_path)
+        prompt_text = settings.speaker_prompt_text_transcription
+    begin_sync(request, "單筆 API", 1)
     try:
+        prompt_speech_16k = read_prompt_audio(audio)
         ensure_runtime(request.app)
         prompt_text_bopomo = to_bopomofo(
             request.app.state.cosyvoice,
             request.app.state.bopomofo_converter,
-            preset[1] if preset else request.app.state.settings.speaker_prompt_text_transcription,
+            prompt_text,
         )
         audio_bytes = synthesize_wav_bytes(
             request.app.state.cosyvoice,
-            read_prompt_audio(preset[0]) if preset else request.app.state.prompt_speech_16k,
+            prompt_speech_16k,
             prompt_text_bopomo,
             payload.input,
             request.app.state.bopomofo_converter,
@@ -703,16 +865,13 @@ def batch_speech_endpoint(
     batch_csv: UploadFile,
     prompt: tuple[Path | UploadFile, str] = Depends(batch_prompt),
 ):
-    begin_usage(request.app)
+    request.state.csv_name = batch_filename(batch_csv)
+    rows = parse_batch_rows(batch_csv.file.read())
+    sync_job = begin_sync(request, request.state.csv_name, len(rows))
     try:
-        ensure_runtime(request.app)
-
         speaker_prompt_audio, prompt_text = prompt
-
-        csv_bytes = batch_csv.file.read()
-        rows = parse_batch_rows(csv_bytes)
-
         prompt_speech_16k = read_prompt_audio(speaker_prompt_audio)
+        ensure_runtime(request.app)
         prompt_text_bopomo = to_bopomofo(
             request.app.state.cosyvoice,
             request.app.state.bopomofo_converter,
@@ -721,7 +880,10 @@ def batch_speech_endpoint(
 
         zip_buffer = BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
-            for row in rows:
+            for index, row in enumerate(rows):
+                request.state.current_filename = row["filename"] + ".wav"
+                with JOB_STORE_LOCK:
+                    sync_job.update(current_filename=request.state.current_filename, completed=index)
                 wav_bytes = synthesize_wav_bytes(
                     request.app.state.cosyvoice,
                     prompt_speech_16k,
@@ -751,28 +913,26 @@ def create_batch_job_endpoint(
     prompt: tuple[Path | UploadFile, str] = Depends(batch_prompt),
 ):
     audio, prompt_text = prompt
-    owner = request.state.user["id"]
-    begin_usage(request.app)
-    job_id = None
-    try:
-        job_id = create_batch_job(
-            owner=owner,
-            csv_bytes=batch_csv.file.read(),
-            csv_name=batch_csv.filename or "batch.csv",
-            speaker_prompt_audio_bytes=audio.read_bytes() if isinstance(audio, Path) else audio.file.read(),
-            speaker_prompt_audio_filename=audio.name if isinstance(audio, Path) else audio.filename or "prompt.wav",
-            speaker_prompt_text_transcription=prompt_text,
-        )
-        record_usage(request.app)
-        threading.Thread(target=run_batch_job, args=(request.app, job_id, owner), daemon=True).start()
-    except Exception:
-        if job_id:
-            with JOB_STORE_LOCK:
+    user = request.state.user
+    state = request.app.state
+    csv_name = request.state.csv_name = batch_filename(batch_csv)
+    # Bound memory during concurrent uploads. No model lock while parsing or decoding.
+    with state.submission_lock:
+        with state.work_ready:
+            if len(state.pending) >= state.settings.batch_queue_limit:
+                raise HTTPException(429, "排隊已滿，請稍後再送出。")
+        rows = parse_batch_rows(batch_csv.file.read())
+        prompt_speech_16k = read_prompt_audio(audio)
+        with state.work_ready:
+            job_id = create_batch_job(user["id"], user["username"], rows, csv_name)
+            try:
+                record_usage(request.app)
+            except Exception:
                 JOB_STORE.pop(job_id, None)
-            shutil.rmtree(JOB_ROOT / job_id, ignore_errors=True)
-        end_usage(request.app)
-        raise
-    return serialize_job(job_id, get_job(job_id, owner))
+                raise
+            state.pending.append((job_id, user["id"], prompt_speech_16k, prompt_text))
+            dispatch_next(request.app)
+            return serialize_job(job_id, JOB_STORE[job_id])
 
 
 @router.get("/batch/jobs")

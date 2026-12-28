@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+
 import torchaudio
 
 
@@ -32,11 +33,37 @@ def read_json_lists(list_file):
             results.update(json.load(fin))
     return results
 
-def load_wav(wav, target_sr):
-    speech, sample_rate = torchaudio.load(wav)
+
+class AudioTooLong(ValueError):
+    pass
+
+
+def load_wav(wav, target_sr, *, max_seconds=None):
+    if max_seconds is None:
+        speech, sample_rate = torchaudio.load(wav)
+    else:
+        # Probe the rate only. FFmpeg's torchaudio.info may decode the entire
+        # stream when the container does not advertise a frame count.
+        if "ffmpeg" in torchaudio.list_audio_backends():
+            reader = torchaudio.io.StreamReader(wav)
+            if reader.default_audio_stream is None:
+                raise ValueError("No audio stream")
+            rate = int(reader.get_src_stream_info(reader.default_audio_stream).sample_rate)
+            del reader
+        else:
+            rate = torchaudio.info(wav).sample_rate
+        if rate <= 0:
+            raise ValueError("Invalid audio sample rate")
+        # Decode one extra frame so the limit never silently truncates audio.
+        speech, sample_rate = torchaudio.load(wav, num_frames=rate * max_seconds + 1)
+        if sample_rate != rate or not speech.size(1):
+            raise ValueError("Invalid audio stream")
+        if speech.size(1) > sample_rate * max_seconds:
+            raise AudioTooLong
+
     speech = speech.mean(dim=0, keepdim=True)
     if sample_rate != target_sr:
-        assert sample_rate > target_sr, 'wav sample rate {} must be greater than {}'.format(sample_rate, target_sr)
+        assert sample_rate > target_sr, f'wav sample rate {sample_rate} must be greater than {target_sr}'
         speech = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=target_sr)(speech)
     return speech
 

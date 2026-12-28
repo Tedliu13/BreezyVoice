@@ -224,7 +224,8 @@
       color: var(--success);
     }
 
-    .status[data-state="error"] {
+    .status[data-state="error"],
+    .file-error {
       color: var(--error);
     }
 
@@ -313,7 +314,18 @@
     #result-message[data-error="true"] { color:var(--error) }
     #result-pages { justify-content:center }
     #result-pages[hidden] { display:none }
-    #admin { margin:20px 28px 0 }
+    #admin, #monitor { margin:20px 28px 0 }
+    #monitor h2 { margin:0 auto 0 0 }
+    #monitor h3 { margin:20px 0 6px; font-size:1rem }
+    #monitor .actions { margin-top:0 }
+    .monitor-list { max-height:300px; overflow:auto; overflow-wrap:anywhere }
+    .monitor-row { padding:10px 0; border-top:1px solid var(--line); line-height:1.55 }
+    .monitor-row strong { display:block; color:var(--success) }
+    #monitor-errors strong, #monitor-update[data-error="true"], #my-jobs .failed { color:var(--error) }
+    #my-jobs { overflow-wrap:anywhere; margin:12px 0 }
+    #online-users { line-height:1.8; overflow-wrap:anywhere }
+    #status { line-height:1.6 }
+    #status[data-state="accepted"] { background:#e5f1e7; color:#214e3b; padding:12px; border-radius:12px }
     #users .actions { padding:12px 0; border-top:1px solid var(--line) }
     #users span { flex:1 1 230px; overflow-wrap:anywhere }
     @media (max-width: 640px) {
@@ -336,16 +348,36 @@
       <div class="account">
         <strong id="username"></strong>
         <a href="#results">我的合成結果</a>
+        <button type="button" id="show-monitor" hidden aria-expanded="false" aria-controls="monitor">服務監看</button>
         <button type="button" id="manage" hidden aria-expanded="false" aria-controls="admin">帳號管理</button>
         <button type="button" class="secondary" id="logout">登出</button>
       </div>
       <h1>BreezyVoice 語音合成</h1>
-      <p>選擇參考聲音並上傳 CSV，系統會逐筆合成 WAV，完成後自動下載 ZIP。每批最多 100 筆，每筆最多 500 字，上傳總量限 32 MiB。</p>
+      <p>選擇參考聲音並上傳 CSV，系統會依序合成。每次執行一批，其餘依序排隊。每批最多 100 筆，每筆最多 500 字，上傳總量限 32 MiB。</p>
     </section>
     <section id="admin" class="card" hidden>
       <h2>帳號管理</h2>
       <p class="hint">請先確認申請者身分。核准後即可登入，停用會撤銷所有登入。</p>
       <div id="users" aria-live="polite"></div>
+    </section>
+
+    <section id="monitor" class="card" hidden aria-labelledby="monitor-title">
+      <div class="actions">
+        <h2 id="monitor-title">服務監看</h2>
+        <button type="button" class="secondary" id="refresh-monitor">重新整理</button>
+      </div>
+      <p class="hint" id="monitor-update" role="status"></p>
+      <h3>線上帳號 <span id="online-count"></span></h3>
+      <div id="online-users"></div>
+      <div class="hint">最近 90 秒內有連線的已登入帳號。</div>
+      <h3>執行與排隊 <span class="hint" id="queue-capacity"></span></h3>
+      <div class="monitor-list" id="monitor-jobs"></div>
+      <h3>錯誤紀錄 <span class="hint">最近 50 筆</span></h3>
+      <div class="monitor-list" id="monitor-errors"></div>
+      <details>
+        <summary>最近完成的批次</summary>
+        <div class="monitor-list" id="monitor-recent"></div>
+      </details>
     </section>
 
     <section class="grid">
@@ -365,8 +397,9 @@
 
         <div class="field" id="upload-field">
           <label for="prompt-audio">參考音檔</label>
-          <input id="prompt-audio" name="speaker_prompt_audio" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg" aria-describedby="prompt-audio-hint" required>
-          <div id="prompt-audio-hint" class="hint">建議使用 5～10 秒的清晰單人錄音。超過 30 秒可能合成失敗。</div>
+          <input id="prompt-audio" name="speaker_prompt_audio" type="file" accept=".wav,.mp3,.m4a,.flac,.ogg" aria-describedby="prompt-audio-hint prompt-audio-error" required>
+          <div id="prompt-audio-hint" class="hint">建議使用 5～10 秒的清晰單人錄音，最長 30 秒。</div>
+          <div id="prompt-audio-error" class="file-error" role="alert"></div>
         </div>
 
         <div class="field">
@@ -376,7 +409,8 @@
 
         <div class="field">
           <label for="batch-csv">批次 CSV</label>
-          <input id="batch-csv" name="batch_csv" type="file" accept=".csv,text/csv" required>
+          <input id="batch-csv" name="batch_csv" type="file" accept=".csv,text/csv" aria-describedby="batch-csv-error" required>
+          <div id="batch-csv-error" class="file-error" role="alert"></div>
         </div>
 
         <div class="actions">
@@ -384,6 +418,7 @@
           <a id="download-link" class="download-link" download="breezyvoice-batch.zip">下載 ZIP</a>
         </div>
 
+        <div id="status" class="status" aria-live="polite"></div>
         <div id="progress-shell" class="progress-shell" aria-live="polite">
           <div class="progress-meta">
             <span id="progress-label">準備中</span>
@@ -399,7 +434,6 @@
           </div>
         </div>
 
-        <div id="status" class="status" aria-live="polite"></div>
       </form>
 
       <section class="card">
@@ -410,12 +444,12 @@
         </div>
         <div class="stats">
           <div class="stat">
-            <div class="stat-label">有人正在使用</div>
+            <div class="stat-label">執行中</div>
             <div id="active-users-text" class="stat-value">否</div>
           </div>
           <div class="stat">
-            <div class="stat-label">當前使用數</div>
-            <div id="active-users-count" class="stat-value">0</div>
+            <div class="stat-label">排隊批次</div>
+            <div id="waiting-count" class="stat-value">0</div>
           </div>
           <div class="stat">
             <div class="stat-label">累計使用人次</div>
@@ -450,6 +484,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
           <button class="secondary" type="button" id="refresh-results">重新整理</button>
         </div>
         <p class="hint">已完成的 ZIP 會保留到你手動刪除。重新登入或服務重啟後，仍可在這裡下載。</p>
+        <div id="my-jobs" aria-live="polite"></div>
         <p id="result-message" role="status"></p>
         <div id="result-list"></div>
         <div id="result-pages" class="actions" hidden>
@@ -461,7 +496,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     </section>
 
     <section class="footer">
-      ZIP 包含 WAV 與 <code>manifest.csv</code>。自行上傳的參考音檔會在工作結束時清除。
+      管理員可查看線上帳號、批次檔名、執行進度與錯誤紀錄。合成結果僅供本人下載。
     </section>
   </main>
 
@@ -471,7 +506,103 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     const preview = document.getElementById("voice-preview");
     const audioInput = document.getElementById("prompt-audio");
     const transcript = document.getElementById("prompt-text");
+    const csvInput = document.getElementById("batch-csv");
     let customText = "";
+
+    function checkAudio(file) {
+      return new Promise(resolve => {
+        const audio = new Audio();
+        const url = URL.createObjectURL(file);
+        const finish = message => {
+          clearTimeout(timer);
+          audio.onloadedmetadata = audio.onerror = null;
+          URL.revokeObjectURL(url);
+          resolve(message);
+        };
+        // The server decodes the file even if this browser cannot read its metadata.
+        const timer = setTimeout(() => finish(""), 3000);
+        audio.preload = "metadata";
+        audio.onerror = () => finish("");
+        audio.onloadedmetadata = () => {
+          const tooLong = Number.isFinite(audio.duration) && audio.duration > 30;
+          finish(tooLong ? {code:"duration", message:"參考音檔超過 30 秒，請改用 5～10 秒的清晰單人錄音。"} : null);
+        };
+        audio.src = url;
+      });
+    }
+
+    // Read logical CSV records, including quoted commas, escaped quotes and line breaks.
+    function* csvRecords(source) {
+      let row = [], field = "", quoted = false;
+      for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (quoted) {
+          if (ch !== '"') field += ch;
+          else if (source[i + 1] === '"') { field += '"'; i++; }
+          else quoted = false;
+        } else if (ch === '"' && !field) {
+          quoted = true;
+        } else if (ch === ",") {
+          row.push(field);
+          field = "";
+        } else if (ch === "\r" || ch === "\n") {
+          if (field || row.length) yield [...row, field];
+          row = [];
+          field = "";
+          if (ch === "\r" && source[i + 1] === "\n") i++;
+        } else {
+          field += ch;
+        }
+      }
+      if (field || row.length) yield [...row, field];
+    }
+
+    async function checkCsv(file) {
+      // Leave unusually large files to the server's CSV reader.
+      if (file.size > 1024 * 1024) return "";
+      const records = csvRecords(await file.text());
+      const headers = records.next().value?.map(s => s.trim().toLowerCase()) || [];
+      const name = ["text", "content_to_synthesize", "content", "input"].find(key => headers.includes(key));
+      if (!name) return "";
+      const column = headers.lastIndexOf(name);
+      let index = 0, count = 0;
+      for (const row of records) {
+        index++;
+        const text = (row[column] || "").trim();
+        if (!text) continue;
+        if (++count > 100) return {code:"rows", message:"批次超過 100 筆，請分成多個 CSV 再送出。"};
+        const length = Array.from(text).length;
+        if (length > 500) return {
+          code:"length", message:"CSV 第 " + index + " 筆資料有 " + length + " 字，每段最多 500 字。請縮短或分段後再送出。"
+        };
+      }
+      return "";
+    }
+
+    const pendingChecks = new Map();
+    function watchFile(input, check) {
+      const error = document.getElementById(input.id + "-error");
+      input.addEventListener("change", async () => {
+        const file = input.files[0];
+        input.setCustomValidity("");
+        error.textContent = "";
+        pendingChecks.delete(input);
+        if (!file) return;
+        const result = check(file).catch(() => "");
+        pendingChecks.set(input, result);
+        const issue = await result;
+        if (pendingChecks.get(input) !== result) return;
+        pendingChecks.delete(input);
+        if (!issue) return;
+        input.setCustomValidity(issue.message);
+        error.textContent = issue.message;
+        fetchJson("/v1/batch/file-issue", {
+          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code:issue.code})
+        }).catch(() => {});
+      });
+    }
+    watchFile(audioInput, checkAudio);
+    watchFile(csvInput, checkCsv);
 
     fetchJson("/v1/voices").then(voices => {
       if (!voices.length) return;
@@ -506,7 +637,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     const elapsedTime = document.getElementById("elapsed-time");
     const runtimeStatusText = document.getElementById("runtime-status-text");
     const activeUsersText = document.getElementById("active-users-text");
-    const activeUsersCount = document.getElementById("active-users-count");
+    const waitingCount = document.getElementById("waiting-count");
     const usageCount = document.getElementById("usage-count");
     const convertedFilesCount = document.getElementById("converted-files-count");
     let progressTimer = null;
@@ -533,8 +664,8 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     function startProgress() {
       const startedAt = Date.now();
       progressShell.dataset.active = "true";
-      progressLabel.textContent = "建立工作中";
-      progressSteps.textContent = "正在上傳檔案並建立批次工作。";
+      progressLabel.textContent = "檢查檔案中";
+      progressSteps.textContent = "通過檢查後才會開始合成。";
       progressCount.textContent = "已完成 0 / 0";
       progressCurrent.textContent = "尚未開始處理。";
       progressBar.style.width = "0%";
@@ -557,7 +688,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
       progressBar.style.width = `${percent}%`;
 
       if (job.status === "queued") {
-        progressLabel.textContent = "排隊中";
+        progressLabel.textContent = "排隊中 · 第 " + job.queue_position + " 位";
         progressSteps.textContent = "批次工作已建立，等待開始處理。";
         progressCurrent.textContent = `待處理，共 ${total} 筆。`;
       } else if (job.status === "processing") {
@@ -582,9 +713,37 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
       }
     }
 
+    let previousActive = [];
+
+    function jobProgress(job) {
+      if (job.status === "failed") return job.error;
+      if (job.status === "queued") return "排隊第 " + job.queue_position + " 位 · 共 " + job.total + " 筆";
+      return "執行中 · 已完成 " + job.completed + "/" + job.total + " 筆" +
+        (job.current_filename ? " · " + job.current_filename : " · 準備中");
+    }
+
+    function monitorRow(title, detail, failed = false) {
+      const row = document.createElement("div");
+      row.className = "monitor-row" + (failed ? " failed" : "");
+      const label = document.createElement("strong");
+      label.textContent = title;
+      row.append(label, document.createTextNode(detail));
+      return row;
+    }
+
     function updateRuntimeStatus(payload) {
       runtimeStatusText.textContent = payload.model_status || "未載入";
-      activeUsersCount.textContent = `${payload.active_users || 0}`;
+      waitingCount.textContent = payload.waiting || 0;
+      const jobs = payload.my_jobs || [];
+      const active = jobs.filter(job => job.status !== "failed");
+      const list = document.getElementById("my-jobs");
+      const changed = jobs.map(job => [job.job_id,job.status,job.completed,job.current,job.queue_position].join("/")).join(",");
+      if (list.dataset.snapshot !== changed) {
+        list.dataset.snapshot = changed;
+        list.replaceChildren(...jobs.map(job => monitorRow(job.csv_name, jobProgress(job), job.status === "failed")));
+      }
+      if (previousActive.some(id => !jobs.some(job => job.job_id === id))) loadResults();
+      previousActive = active.map(job => job.job_id);
       activeUsersText.textContent = (payload.active_users || 0) > 0 ? "是" : "否";
       usageCount.textContent = `${payload.usage_count || 0}`;
       convertedFilesCount.textContent = `${payload.converted_files_count || 0}`;
@@ -703,6 +862,48 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
       }
     }
 
+    const monitor = document.getElementById("monitor");
+    const showMonitor = document.getElementById("show-monitor");
+    const timestamp = value => new Date(value).toLocaleString("zh-TW", {hour12:false});
+    const summary = parts => parts.filter(Boolean).join(" · ");
+    function displayRows(id, rows, empty) {
+      const list = document.getElementById(id);
+      list.replaceChildren(...rows);
+      if (!rows.length) list.textContent = empty;
+    }
+    let monitoring = false;
+    async function refreshMonitor() {
+      if (monitor.hidden || monitoring) return;
+      monitoring = true;
+      const notice = document.getElementById("monitor-update");
+      try {
+        const data = await fetchJson("/admin/monitor");
+        document.getElementById("online-count").textContent = "（" + data.online.length + "）";
+        document.getElementById("online-users").textContent = data.online.map(u => u.username).join("、") || "目前無人在線。";
+        document.getElementById("queue-capacity").textContent = "同時執行 1 份，最多等候 " + data.limit + " 份";
+        displayRows("monitor-jobs", data.jobs.map(job =>
+          monitorRow(summary([job.username, job.csv_name]), jobProgress(job))), "目前沒有執行或排隊中的工作。");
+        displayRows("monitor-errors", data.errors.map(log => monitorRow(
+          summary([timestamp(log.logged_at), log.username, log.stage, log.csv_name, log.current_filename]),
+          summary([log.detail, log.job_id && "工作 " + log.job_id.slice(0,8)]))), "目前沒有錯誤紀錄。");
+        displayRows("monitor-recent", data.recent.map(job => monitorRow(
+          summary([job.username, job.csv_name]), timestamp(job.finished_at) + " · 已完成 " + job.total + " 筆")),
+          "目前沒有已完成的批次。");
+        notice.dataset.error = "false";
+        notice.textContent = "每 5 秒更新 · 最後更新 " + timestamp(Date.now());
+      } catch (error) {
+        notice.dataset.error = "true";
+        notice.textContent = "更新失敗，資料可能已過期。" + error.message;
+      } finally { monitoring = false; }
+    }
+    showMonitor.onclick = () => {
+      monitor.hidden = !monitor.hidden;
+      showMonitor.setAttribute("aria-expanded", String(!monitor.hidden));
+      refreshMonitor();
+    };
+    document.getElementById("refresh-monitor").onclick = refreshMonitor;
+    setInterval(refreshMonitor, 5000);
+
     const manage = document.getElementById("manage");
     const admin = document.getElementById("admin");
     const users = document.getElementById("users");
@@ -710,6 +911,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
     fetchJson("/auth/me").then(user => {
       document.getElementById("username").textContent = user.username;
       manage.hidden = !user.is_admin;
+      showMonitor.hidden = !user.is_admin;
     }).catch(reportError);
 
     document.getElementById("logout").onclick = async () => {
@@ -761,14 +963,22 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      resetDownload();
-      setStatus("準備送出批次工作，這可能需要一些時間。");
-      startProgress();
+      if (submitButton.disabled) return;
       submitButton.disabled = true;
+      while (pendingChecks.has(csvInput) || (!audioInput.disabled && pendingChecks.has(audioInput))) {
+        await Promise.all([pendingChecks.get(csvInput), audioInput.disabled ? null : pendingChecks.get(audioInput)]);
+      }
+      if (!form.reportValidity()) {
+        submitButton.disabled = false;
+        return;
+      }
+      resetDownload();
+      setStatus("正在檢查參考音檔與批次 CSV。");
+      startProgress();
 
       const formData = new FormData();
       const promptAudio = audioInput.files[0];
-      const batchCsv = document.getElementById("batch-csv").files[0];
+      const batchCsv = csvInput.files[0];
       const promptText = transcript.value.trim();
 
       if ((!voiceSelect.value && !promptAudio) || !batchCsv || !promptText) {
@@ -786,12 +996,16 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
       }
       formData.append("batch_csv", batchCsv);
 
+      let accepted = false;
       try {
         const createdJob = await fetchJson("/v1/batch/jobs", {
           method: "POST",
           body: formData
         });
 
+        accepted = true;
+        setStatus("工作已受理，可以關閉視窗。系統會在背景排隊並合成，稍後請到「我的合成結果」查看進度或下載 ZIP。保持視窗開啟可自動下載。", "accepted");
+        statusEl.scrollIntoView({block:"nearest"});
         updateProgress(createdJob);
         await refreshRuntimeStatus();
 
@@ -803,6 +1017,7 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
           await refreshRuntimeStatus();
         }
 
+        accepted = false;
         if (job.status !== "completed" || !job.download_url) {
           throw new Error(job.error || "批次工作未成功完成。");
         }
@@ -815,7 +1030,8 @@ demo,歡迎使用 BreezyVoice 的批次文字轉語音功能</div>
         await Promise.all([refreshRuntimeStatus(), loadResults()]);
       } catch (error) {
         await refreshRuntimeStatus();
-        setStatus(error.message || "批次合成失敗。", "error");
+        setStatus(accepted ? "工作已受理，暫時無法更新進度。請到「我的合成結果」確認，避免重複送出。" :
+          error.message || "批次合成失敗。", "error");
       } finally {
         stopProgress();
         submitButton.disabled = false;
